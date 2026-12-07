@@ -466,15 +466,32 @@ pub fn render_card(
     lines.push(sep.clone());
     lines.push(spd_line);
 
-    // Full-width rolling sparkline (hidden in compact mode)
+    // Rolling sparkline with active window average (hidden in compact mode)
     if !compact {
-        // "  History (30s) [" (17) + "]" (1) + 2 right margin = 20
-        let sp_w = inner_w.saturating_sub(20).clamp(24, 60);
+        // "  History (24s) [" (17) + "]  avg 1234" (11) + 2 right margin = 30
+        let sp_w = inner_w.saturating_sub(30).clamp(18, 60);
         let window_s = ((sp_w as f64) * interval).round() as u64;
         let sp = sparkline(&state.history, sp_w, scale, t);
+        let active_samples: Vec<f64> = state
+            .history
+            .iter()
+            .rev()
+            .take(sp_w)
+            .copied()
+            .filter(|&v| v > 0.5)
+            .collect();
+        let avg_tps = if !active_samples.is_empty() {
+            active_samples.iter().sum::<f64>() / (active_samples.len() as f64)
+        } else {
+            snap.median_decode_tps.unwrap_or(0.0)
+        };
         let lbl = format!("History ({window_s}s)");
+        let avg_lbl = format!("avg {avg_tps:.0}");
         lines.push(pad_line(
-            &format!("  {}{:<13}{} [{}]", t.muted, lbl, t.reset, sp),
+            &format!(
+                "  {}{:<13}{} [{}]  {}{}{}",
+                t.muted, lbl, t.reset, sp, t.muted, avg_lbl, t.reset
+            ),
             box_w,
             t,
         ));
