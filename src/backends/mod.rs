@@ -1,0 +1,299 @@
+//! Backend auto-detection, parallel port discovery, and polling.
+
+pub mod llamacpp;
+pub mod ollama;
+pub mod sglang;
+pub mod splash;
+pub mod tgi;
+pub mod trtllm;
+pub mod vllm;
+
+use std::collections::HashSet;
+use std::thread;
+use std::time::Duration;
+
+use serde_json::Value;
+
+use crate::http;
+use crate::models::ServerSnapshot;
+
+pub const DEFAULT_PORTS: &[u16] = &[8000, 8123, 18000, 8080, 30000, 11434, 1234, 8002];
+
+pub fn backend_display_name(backend: &str) -> &str {
+    match backend {
+        "vllm" => "vLLM",
+        "splash" => "Splash",
+        "llamacpp" => "llama.cpp",
+        "sglang" => "SGLang",
+        "ollama" => "Ollama",
+        "trtllm" => "TensorRT-LLM",
+        "tgi" => "HF TGI",
+        "lmstudio" => "LM Studio",
+        "openai" => "OpenAI API",
+        other => other,
+    }
+}
+
+pub fn normalize_url(raw: &str) -> String {
+    let s = raw.trim().trim_end_matches('/');
+    if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+        return format!("http://127.0.0.1:{s}");
+    }
+    if !s.contains("://") {
+        return format!("http://{s}");
+    }
+    s.to_string()
+}
+
+pub fn detect_metrics_backend(text: &str) -> Option<&'static str> {
+    if text.contains("vllm:") {
+        Some("vllm")
+    } else if text.contains("sglang:") {
+        Some("sglang")
+    } else if text.contains("llamacpp:") {
+        Some("llamacpp")
+    } else if text.contains("nv_trt_llm_") || text.contains("trtllm_") {
+        Some("trtllm")
+    } else if text.contains("tgi_") {
+        Some("tgi")
+    } else {
+        None
+    }
+}
+
+fn is_splash_payload(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.contains_key("memory_actual")
+        || obj.contains_key("memory_governor")
+        || obj.contains_key("active_requests")
+        || obj.contains_key("memory_plan")
+}
+
+fn is_llamacpp_slots(val: &Value) -> bool {
+    let Some(arr) = val.as_array() else {
+        return false;
+    };
+    let Some(first) = arr.first().and_then(Value::as_object) else {
+        return false;
+    };
+    first.contains_key("id") || first.contains_key("n_ctx") || first.contains_key("is_processing")
+}
+
+pub fn parse_openai_models(val: &Value, url: &str) -> Option<ServerSnapshot> {
+    let first = val.get("data")?.as_array()?.first()?.as_object()?;
+    let id = first.get("id").and_then(Value::as_str)?;
+    let owned_by = first
+        .get("owned_by")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let (backend, hint) = match owned_by.as_str() {
+        "sglang" => (
+            "sglang",
+            "Start SGLang with --enable-metrics for live tok/s & KV stats",
+        ),
+        "vllm" => (
+            "vllm",
+            "Prometheus /metrics unavailable on this vLLM endpoint",
+        ),
+        "llamacpp" | "llama.cpp" => (
+            "llamacpp",
+            "Start llama-server with --metrics --slots for live stats",
+        ),
+        "organization_owner" | "lmstudio" => (
+            "lmstudio",
+            "LM Studio online (no /metrics endpoint exposed)",
+        ),
+        _ => (
+            "openai",
+            "OpenAI-compatible server online (no /metrics endpoint exposed)",
+        ),
+    };
+
+    let mut snap = ServerSnapshot::new(backend, url);
+    snap.model = id.to_string();
+    snap.max_context_tokens = first.get("max_model_len").and_then(Value::as_u64);
+    snap.notice = Some(hint.to_string());
+    Some(snap)
+}
+
+pub fn poll_server(url: &str, backend_hint: Option<&str>, timeout: Duration) -> ServerSnapshot {
+    let base = normalize_url(url);
+
+    match backend_hint {
+        Some("vllm") => {
+            return match http::get_text(&format!("{base}/metrics"), timeout) {
+                Some(t) => vllm::parse_vllm_metrics(&t, &base),
+                None => ServerSnapshot::with_error("vllm", &base, "unreachable"),
+            };
+        }
+        Some("sglang") => {
+            return match http::get_text(&format!("{base}/metrics"), timeout) {
+                Some(t) => sglang::parse_sglang_metrics(&t, &base),
+                None => ServerSnapshot::with_error("sglang", &base, "unreachable"),
+            };
+        }
+        Some("splash") => {
+            return match http::get_json(&format!("{base}/status"), timeout) {
+                Some(v) if v.is_object() => splash::parse_splash_status(&v, &base),
+                _ => ServerSnapshot::with_error("splash", &base, "unreachable"),
+            };
+        }
+        Some("llamacpp") => {
+            let metrics = http::get_text(&format!("{base}/metrics"), timeout);
+            let slots = http::get_json(&format!("{base}/slots"), timeout.min(Duration::from_secs(1)));
+            if metrics.is_none() && slots.as_ref().and_then(Value::as_array).is_none() {
+                return ServerSnapshot::with_error("llamacpp", &base, "unreachable");
+            }
+            return llamacpp::parse_llamacpp(metrics.as_deref(), slots.as_ref(), &base);
+        }
+        Some("trtllm") => {
+            return match http::get_text(&format!("{base}/metrics"), timeout) {
+                Some(t) => trtllm::parse_trtllm_metrics(&t, &base),
+                None => ServerSnapshot::with_error("trtllm", &base, "unreachable"),
+            };
+        }
+        Some("tgi") => {
+            return match http::get_text(&format!("{base}/metrics"), timeout) {
+                Some(t) => tgi::parse_tgi_metrics(&t, &base),
+                None => ServerSnapshot::with_error("tgi", &base, "unreachable"),
+            };
+        }
+        Some("ollama") => {
+            return match http::get_json(&format!("{base}/api/ps"), timeout) {
+                Some(v) if v.is_object() => ollama::parse_ollama_ps(&v, &base),
+                _ => ServerSnapshot::with_error("ollama", &base, "unreachable"),
+            };
+        }
+        _ => {}
+    }
+
+    // Auto-detect backend
+    if let Some(text) = http::get_text(&format!("{base}/metrics"), timeout) {
+        match detect_metrics_backend(&text) {
+            Some("vllm") => return vllm::parse_vllm_metrics(&text, &base),
+            Some("sglang") => return sglang::parse_sglang_metrics(&text, &base),
+            Some("trtllm") => return trtllm::parse_trtllm_metrics(&text, &base),
+            Some("tgi") => return tgi::parse_tgi_metrics(&text, &base),
+            Some("llamacpp") => {
+                let slots =
+                    http::get_json(&format!("{base}/slots"), timeout.min(Duration::from_millis(800)));
+                return llamacpp::parse_llamacpp(Some(&text), slots.as_ref(), &base);
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(status) = http::get_json(&format!("{base}/status"), timeout) {
+        if is_splash_payload(&status) {
+            return splash::parse_splash_status(&status, &base);
+        }
+    }
+
+    if let Some(ps) = http::get_json(&format!("{base}/api/ps"), timeout) {
+        if ps.get("models").and_then(Value::as_array).is_some() {
+            return ollama::parse_ollama_ps(&ps, &base);
+        }
+    }
+
+    if let Some(slots) = http::get_json(&format!("{base}/slots"), timeout) {
+        if is_llamacpp_slots(&slots) {
+            return llamacpp::parse_llamacpp(None, Some(&slots), &base);
+        }
+    }
+
+    if let Some(models) = http::get_json(&format!("{base}/v1/models"), timeout) {
+        if let Some(snap) = parse_openai_models(&models, &base) {
+            return snap;
+        }
+    }
+
+    ServerSnapshot::with_error(
+        backend_hint.unwrap_or("unknown"),
+        &base,
+        "no supported inference endpoint found",
+    )
+}
+
+/// One-time static metadata fetch for backends whose `/metrics` omits device/context info.
+/// Returns `(subtitle_extra, max_context_tokens)`.
+pub fn fetch_static_metadata(
+    url: &str,
+    backend: &str,
+    timeout: Duration,
+) -> (Option<String>, Option<u64>) {
+    let base = normalize_url(url);
+    let short_timeout = timeout.min(Duration::from_millis(800));
+
+    if backend == "sglang" {
+        if let Some(info) = http::get_json(&format!("{base}/get_server_info"), short_timeout) {
+            let mut parts = Vec::new();
+            if let Some(dev) = info.get("device").and_then(Value::as_str) {
+                let dev_up = dev.to_ascii_uppercase();
+                let tp = info.get("tp_size").and_then(Value::as_u64).unwrap_or(1);
+                parts.push(format!("{dev_up} TP={tp}"));
+            }
+            if let Some(spec) = info.get("speculative_algorithm").and_then(Value::as_str) {
+                if !spec.is_empty() && !spec.eq_ignore_ascii_case("none") {
+                    parts.push(spec.to_string());
+                }
+            }
+            let ctx = info
+                .get("context_length")
+                .and_then(Value::as_u64)
+                .or_else(|| info.get("max_total_tokens").and_then(Value::as_u64));
+            let sub = (!parts.is_empty()).then(|| parts.join(" | "));
+            return (sub, ctx);
+        }
+    }
+
+    if matches!(backend, "vllm" | "sglang") {
+        if let Some(models) = http::get_json(&format!("{base}/v1/models"), short_timeout) {
+            let ctx = models
+                .get("data")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first())
+                .and_then(|m| m.get("max_model_len"))
+                .and_then(Value::as_u64);
+            return (None, ctx);
+        }
+    }
+
+    (None, None)
+}
+
+pub fn discover_servers(ports: &[u16], host: &str, timeout: Duration) -> Vec<ServerSnapshot> {
+    let mut seen = HashSet::new();
+    let unique: Vec<u16> = ports.iter().copied().filter(|p| seen.insert(*p)).collect();
+    if unique.is_empty() {
+        return Vec::new();
+    }
+
+    let tcp_timeout = timeout.min(Duration::from_millis(200));
+    thread::scope(|s| {
+        let handles: Vec<_> = unique
+            .into_iter()
+            .map(|port| {
+                s.spawn(move || {
+                    if !http::port_open(host, port, tcp_timeout) {
+                        return None;
+                    }
+                    let snap = poll_server(&format!("http://{host}:{port}"), None, timeout);
+                    if snap.error.is_some() {
+                        None
+                    } else {
+                        Some(snap)
+                    }
+                })
+            })
+            .collect();
+
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().ok().flatten())
+            .collect()
+    })
+}

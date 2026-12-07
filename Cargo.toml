@@ -1,0 +1,19 @@
+[package]
+name = "infertop"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight terminal monitor for live LLM inference servers (vLLM, SGLang, llama.cpp, Splash, Ollama)"
+license = "MIT"
+keywords = ["llm", "vllm", "sglang", "llamacpp", "tui"]
+categories = ["command-line-utilities"]
+
+[dependencies]
+libc = "0.2"
+serde_json = "1.0"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
