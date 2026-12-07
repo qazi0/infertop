@@ -193,7 +193,7 @@ fn gradient_bar(value: f64, vmax: f64, width: usize, t: Theme, mode: &str) -> St
     out
 }
 
-fn sparkline(samples: &VecDeque<f64>, width: usize, vmax: f64, t: Theme) -> (String, f64) {
+fn sparkline(samples: &VecDeque<f64>, width: usize, vmax: f64, t: Theme) -> String {
     let mut data: Vec<f64> = Vec::with_capacity(width);
     if samples.len() < width {
         data.resize(width - samples.len(), 0.0);
@@ -203,24 +203,23 @@ fn sparkline(samples: &VecDeque<f64>, width: usize, vmax: f64, t: Theme) -> (Str
     }
 
     let win_peak = data.iter().copied().fold(0.0_f64, f64::max);
-    let hi = win_peak.max(vmax.min(50.0));
-    let t_mid = vmax * 0.40;
-    let t_high = vmax * 0.72;
+    let hi = vmax.max(win_peak).max(1.0);
+    let t_mid = hi * 0.45;
+    let t_high = hi * 0.75;
+    let t_peak = hi * 0.90;
     let max_idx = (SPARK_CHARS.len() - 1) as f64;
 
     let mut out = String::with_capacity(width * 24);
     for v in data {
-        let idx = if hi > 0.0 {
-            ((v / hi) * max_idx).round().clamp(0.0, max_idx) as usize
-        } else {
-            0
-        };
+        let idx = ((v / hi) * max_idx).round().clamp(0.0, max_idx) as usize;
         let col = if v <= 0.1 {
             t.track
         } else if v < t_mid {
             t.speed_1
         } else if v < t_high {
             t.speed_2
+        } else if v < t_peak {
+            t.speed_3
         } else {
             t.speed_4
         };
@@ -228,7 +227,7 @@ fn sparkline(samples: &VecDeque<f64>, width: usize, vmax: f64, t: Theme) -> (Str
         out.push(SPARK_CHARS[idx]);
     }
     out.push_str(t.reset);
-    (out, win_peak)
+    out
 }
 
 fn pad_line(content: &str, box_w: usize, t: Theme) -> String {
@@ -324,7 +323,14 @@ pub fn render_card(
 
     let backend_name = backend_display_name(&snap.backend);
     let title = state.title.as_deref().unwrap_or(backend_name);
-    let scale = max_tps.unwrap_or(if snap.backend == "splash" { 200.0 } else { 250.0 });
+    // Auto-scale bar & sparkline to this server's observed peak unless --max-tps is pinned
+    let scale = max_tps.unwrap_or_else(|| {
+        state
+            .peak_decode_tps
+            .max(state.smoothed_decode_tps)
+            .max(snap.median_decode_tps.unwrap_or(0.0))
+            .max(50.0)
+    });
 
     let is_active =
         snap.running_requests > 0 || state.live_decode_tps > 0.5 || state.live_prefill_tps > 1.0;
@@ -460,15 +466,15 @@ pub fn render_card(
     lines.push(sep.clone());
     lines.push(spd_line);
 
-    // Sparkline with live window peak
+    // Full-width rolling sparkline (hidden in compact mode)
     if !compact {
-        let sp_w = inner_w.saturating_sub(30).clamp(18, 60);
+        // "  History (30s) [" (17) + "]" (1) + 2 right margin = 20
+        let sp_w = inner_w.saturating_sub(20).clamp(24, 60);
         let window_s = ((sp_w as f64) * interval).round() as u64;
-        let (sp, win_peak) = sparkline(&state.history, sp_w, scale, t);
+        let sp = sparkline(&state.history, sp_w, scale, t);
         let lbl = format!("History ({window_s}s)");
-        let peak_lbl = format!("max {win_peak:.0}");
         lines.push(pad_line(
-            &format!("  {}{:<13}{} [{}]  {}{}{}", t.muted, lbl, t.reset, sp, t.muted, peak_lbl, t.reset),
+            &format!("  {}{:<13}{} [{}]", t.muted, lbl, t.reset, sp),
             box_w,
             t,
         ));

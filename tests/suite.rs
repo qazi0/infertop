@@ -379,6 +379,7 @@ fn test_ui_glyphs_and_border_alignment() {
             assert_eq!(last.matches('╰').count(), 2);
             assert_eq!(last.matches('╯').count(), 2);
         }
-        assert!(rendered.contains("max 210"));
+        assert!(rendered.contains("Peak 210.4"));
+        assert!(!rendered.contains("max 210"));
     }
 }

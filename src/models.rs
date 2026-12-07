@@ -288,8 +288,8 @@ impl TrackerState {
                 (EMA_ALPHA * decode_tps) + ((1.0 - EMA_ALPHA) * self.smoothed_decode_tps);
         }
 
-        if decode_tps > self.peak_decode_tps {
-            self.peak_decode_tps = decode_tps;
+        if self.smoothed_decode_tps > self.peak_decode_tps {
+            self.peak_decode_tps = self.smoothed_decode_tps;
         }
         self.push_history(self.smoothed_decode_tps);
         // Apply one-time cached static metadata (e.g. SGLang /get_server_info or vLLM /v1/models Ctx)
