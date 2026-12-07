@@ -6,11 +6,16 @@ Lightweight terminal monitor for live LLM inference servers. Written in Rust: si
 
 ## Install
 
+Pre-built binaries for macOS (arm64 / x86_64) and static Linux (x86_64 / arm64), no Rust toolchain needed:
+
 ```bash
-cargo install --path .
-# or build directly:
-cargo build --release
-cp target/release/infertop ~/.local/bin/
+curl -fsSL https://raw.githubusercontent.com/qazi0/infertop/main/install.sh | sh
+```
+
+Or download directly from [GitHub Releases](https://github.com/qazi0/infertop/releases), or build from source:
+
+```bash
+cargo install --git https://github.com/qazi0/infertop
 ```
 
 ## Usage
