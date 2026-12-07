@@ -432,11 +432,9 @@ pub fn render_card(
         state.live_decode_tps
     };
     let spd_num = format!("{display_tps:6.1} tok/s");
-    let spd_ref = if let Some(med) = snap.median_decode_tps.filter(|&v| v > 0.0) {
-        if snap.backend == "splash" {
+    let spd_ref = if state.peak_decode_tps <= 0.1 {
+        if let Some(med) = snap.median_decode_tps.filter(|&v| v > 0.0) {
             format!("(Avg {med:5.1})")
-        } else if state.peak_decode_tps <= 0.1 {
-            format!("(Med {med:5.1})")
         } else {
             format!("(Peak {:5.1})", state.peak_decode_tps)
         }
