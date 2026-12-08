@@ -16,6 +16,8 @@ pub struct UserConfig {
     pub urls: Vec<String>,
     pub ports: Vec<u16>,
     pub titles: HashMap<String, String>,
+    pub api_key: Option<String>,
+    pub api_key_file: Option<String>,
 }
 
 impl Default for UserConfig {
@@ -30,6 +32,8 @@ impl Default for UserConfig {
             urls: Vec::new(),
             ports: Vec::new(),
             titles: HashMap::new(),
+            api_key: None,
+            api_key_file: None,
         }
     }
 }
@@ -146,6 +150,18 @@ pub fn parse_config_toml(text: &str) -> UserConfig {
                     .split(',')
                     .filter_map(|s| s.trim().parse::<u16>().ok())
                     .collect();
+            }
+            "api_key" => {
+                let v = unquote(val);
+                if !v.is_empty() {
+                    cfg.api_key = Some(v);
+                }
+            }
+            "api_key_file" => {
+                let v = unquote(val);
+                if !v.is_empty() {
+                    cfg.api_key_file = Some(v);
+                }
             }
             _ => {}
         }

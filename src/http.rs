@@ -1,7 +1,8 @@
-//! Minimal stdlib HTTP/1.1 GET client over `std::net::TcpStream`.
+//! Minimal HTTP/1.1 GET client over `std::net::TcpStream`, with `https://` support via `curl -K -`.
 
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 /// Parse `http://host:port/path` into `(host, port, path)`.
@@ -68,16 +69,61 @@ pub fn port_open(host: &str, port: u16, timeout: Duration) -> bool {
     false
 }
 
-/// Perform an HTTP/1.1 GET and return the UTF-8 response body on 2xx/3xx.
-pub fn get_text(url: &str, timeout: Duration) -> Option<String> {
+/// Perform an HTTPS GET via system `curl`, passing URL and Bearer token over stdin (`-K -`)
+/// so credentials never appear in process arguments or `ps`.
+fn get_https_text(url: &str, timeout: Duration, bearer: Option<&str>) -> Option<String> {
+    let max_time = format!("{:.2}", timeout.as_secs_f64().max(0.5));
+    let mut child = Command::new("curl")
+        .args(["-fsSL", "--max-time", &max_time, "-K", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        let escaped_url = url.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = writeln!(stdin, "url = \"{escaped_url}\"");
+        let _ = writeln!(stdin, "header = \"User-Agent: infertop\"");
+        let _ = writeln!(stdin, "header = \"Accept: */*\"");
+        if let Some(tok) = bearer {
+            let clean = tok.trim().replace(['\r', '\n'], "");
+            if !clean.is_empty() {
+                let escaped_tok = clean.replace('\\', "\\\\").replace('"', "\\\"");
+                let _ = writeln!(stdin, "header = \"Authorization: Bearer {escaped_tok}\"");
+            }
+        }
+    }
+
+    let output = child.wait_with_output().ok()?;
+    if !output.status.success() || output.stdout.is_empty() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+/// Perform an HTTP/HTTPS GET and return the UTF-8 response body on 2xx/3xx.
+pub fn get_text(url: &str, timeout: Duration, bearer: Option<&str>) -> Option<String> {
+    if url.starts_with("https://") {
+        return get_https_text(url, timeout, bearer);
+    }
+
     let (host, port, path) = parse_http_url(url)?;
     let addr: SocketAddr = (host.as_str(), port).to_socket_addrs().ok()?.next()?;
     let mut stream = TcpStream::connect_timeout(&addr, timeout).ok()?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
+    let auth_line = match bearer.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(tok) => {
+            let clean = tok.replace(['\r', '\n'], "");
+            format!("Authorization: Bearer {clean}\r\n")
+        }
+        None => String::new(),
+    };
+
     let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: infertop\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUser-Agent: infertop\r\nAccept: */*\r\n{auth_line}Connection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes()).ok()?;
 
@@ -109,7 +155,7 @@ pub fn get_text(url: &str, timeout: Duration) -> Option<String> {
     }
 }
 
-pub fn get_json(url: &str, timeout: Duration) -> Option<serde_json::Value> {
-    let text = get_text(url, timeout)?;
+pub fn get_json(url: &str, timeout: Duration, bearer: Option<&str>) -> Option<serde_json::Value> {
+    let text = get_text(url, timeout, bearer)?;
     serde_json::from_str(&text).ok()
 }

@@ -1,6 +1,6 @@
 [package]
 name = "infertop"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "Lightweight terminal monitor for live LLM inference servers (vLLM, SGLang, llama.cpp, Splash, Ollama)"
 license = "MIT"
