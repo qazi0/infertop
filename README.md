@@ -46,6 +46,7 @@ Default scan ports: `8000, 8123, 18000, 8080, 30000, 11434, 1234, 8002` (overrid
 | Backend | Endpoint | Metrics |
 | --- | --- | --- |
 | vLLM | `/metrics` | decode/prefill tok/s, KV cache + pool size, MTP/spec accept, prefix cache, active/waiting |
+| Infernix | `/metrics` | decode/prefill tok/s, device KV pages, DFlash2/spec accept + tok/step, prefix cache, active/waiting |
 | Splash | `/status` | decode/prefill tok/s (server `age_ms`), memory vs. governor cap, DFlash2 accept, prefix cache, TTFT p50, active requests |
 | llama.cpp | `/metrics`, `/slots` | decode/prefill tok/s, KV cache ratio/tokens, active slots, deferred requests |
 | SGLang | `/metrics`, `/v1/models` | decode/prefill tok/s, token usage, radix cache hit rate, spec accept rate/length, running/queued |
