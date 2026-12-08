@@ -1,5 +1,6 @@
 //! Backend auto-detection, parallel port discovery, and polling.
 
+pub mod infernix;
 pub mod llamacpp;
 pub mod ollama;
 pub mod sglang;
@@ -23,6 +24,7 @@ pub fn backend_display_name(backend: &str) -> &str {
     match backend {
         "vllm" => "vLLM",
         "splash" => "Splash",
+        "infernix" => "Infernix",
         "llamacpp" => "llama.cpp",
         "sglang" => "SGLang",
         "ollama" => "Ollama",
@@ -53,6 +55,8 @@ pub fn detect_metrics_backend(text: &str) -> Option<&'static str> {
         Some("vllm")
     } else if text.contains("sglang:") {
         Some("sglang")
+    } else if text.contains("infernix_") {
+        Some("infernix")
     } else if text.contains("llamacpp:") {
         Some("llamacpp")
     } else if text.contains("nv_trt_llm_") || text.contains("trtllm_") {
@@ -150,6 +154,12 @@ pub fn poll_server(
                 _ => ServerSnapshot::with_error("splash", &base, "unreachable"),
             };
         }
+        Some("infernix") => {
+            return match http::get_text(&format!("{base}/metrics"), timeout, bearer) {
+                Some(t) => infernix::parse_infernix_metrics(&t, &base),
+                None => ServerSnapshot::with_error("infernix", &base, "unreachable"),
+            };
+        }
         Some("llamacpp") => {
             let metrics = http::get_text(&format!("{base}/metrics"), timeout, bearer);
             let slots =
@@ -185,6 +195,7 @@ pub fn poll_server(
         match detect_metrics_backend(&text) {
             Some("vllm") => return vllm::parse_vllm_metrics(&text, &base),
             Some("sglang") => return sglang::parse_sglang_metrics(&text, &base),
+            Some("infernix") => return infernix::parse_infernix_metrics(&text, &base),
             Some("trtllm") => return trtllm::parse_trtllm_metrics(&text, &base),
             Some("tgi") => return tgi::parse_tgi_metrics(&text, &base),
             Some("llamacpp") => {

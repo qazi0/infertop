@@ -1,5 +1,6 @@
 use serde_json::json;
 
+use infertop::backends::infernix::parse_infernix_metrics;
 use infertop::backends::llamacpp::parse_llamacpp;
 use infertop::backends::ollama::parse_ollama_ps;
 use infertop::backends::sglang::parse_sglang_metrics;
@@ -272,6 +273,33 @@ tgi_request_mean_time_per_token_duration_count 1000.0
     assert_eq!(h_snap.waiting_requests, 3);
     assert_eq!(h_snap.total_gen_tokens, Some(15000));
     assert!((h_snap.median_decode_tps.unwrap() - 100.0).abs() < 1e-6);
+
+    // Infernix /metrics
+    let infernix_text = r#"
+infernix_model_info{model_name="qwen4-35b-a3b-fast",speculative_backend="dflash2",kv="int8"} 1
+infernix_max_concurrency 8
+infernix_max_context_tokens 262144
+infernix_requests_running 2
+infernix_requests_waiting 1
+infernix_generation_tokens_total 479442
+infernix_prefill_tokens_total 1294992
+infernix_prompt_tokens_total 33060732
+infernix_prompt_tokens_cached_total 31765740
+infernix_device_kv_used_pages 23106
+infernix_device_kv_capacity_pages 32776
+infernix_spec_decode_rounds_total 182991
+infernix_spec_decode_draft_tokens_total 489308
+infernix_spec_decode_accepted_tokens_total 277161
+"#;
+    assert_eq!(detect_metrics_backend(infernix_text), Some("infernix"));
+    let i_snap = parse_infernix_metrics(infernix_text, "http://127.0.0.1:18000");
+    assert_eq!(i_snap.backend, "infernix");
+    assert_eq!(i_snap.model, "qwen4-35b-a3b-fast");
+    assert_eq!(i_snap.max_context_tokens, Some(262144));
+    assert!(i_snap.subtitle_extra.contains("DFLASH2"));
+    assert!(i_snap.kv_cache_pct.unwrap() > 70.0);
+    assert!(i_snap.spec_accept_pct.unwrap() > 56.0);
+    assert!(i_snap.prefix_cache_pct.unwrap() > 96.0);
 }
 
 #[test]
