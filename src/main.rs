@@ -1,6 +1,7 @@
 //! CLI entry point for infertop.
 
 use std::env;
+use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -30,6 +31,8 @@ struct CliArgs {
     once: bool,
     no_color: Option<bool>,
     config: Option<PathBuf>,
+    api_key: Option<String>,
+    api_key_file: Option<String>,
     timeout: f64,
 }
 
@@ -41,7 +44,9 @@ fn print_help() {
          \x20   infertop [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-         \x20   --url <URL|PORT>      Target server URL or port (repeatable)\n\
+         \x20   --url <URL|PORT>      Target server URL or port (repeatable, http:// or https://)\n\
+         \x20   --api-key <TOKEN>     Bearer token for authenticated endpoints (or INFERTOP_API_KEY)\n\
+         \x20   --api-key-file <PATH> File containing Bearer token (e.g. ~/.config/conduit/key)\n\
          \x20   --ports <LIST>        Comma-separated local ports for auto-discovery\n\
          \x20   --theme <NAME>        Theme: midnight (default), emerald, amber, mono\n\
          \x20   --interval <SECS>     Refresh interval in seconds (default: 0.5)\n\
@@ -71,6 +76,8 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         once: false,
         no_color: None,
         config: None,
+        api_key: None,
+        api_key_file: None,
         timeout: 2.0,
     };
 
@@ -144,6 +151,12 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
                 let v = iter.next().ok_or("--config requires a value")?;
                 args.config = Some(PathBuf::from(v));
             }
+            "--api-key" => {
+                args.api_key = Some(iter.next().ok_or("--api-key requires a value")?);
+            }
+            "--api-key-file" => {
+                args.api_key_file = Some(iter.next().ok_or("--api-key-file requires a value")?);
+            }
             "--timeout" => {
                 let v = iter.next().ok_or("--timeout requires a value")?;
                 let secs = v
@@ -161,11 +174,60 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
     Ok(Some(args))
 }
 
-fn poll_all(trackers: &mut [TrackerState], timeout: Duration, start: Instant) {
+fn expand_tilde(path: &str) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/") {
+        if let Ok(home) = env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(path)
+}
+
+fn resolve_bearer(
+    cli_key: Option<&str>,
+    cli_file: Option<&str>,
+    cfg_key: Option<&str>,
+    cfg_file: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(k) = cli_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(k.to_string()));
+    }
+    if let Some(path) = cli_file {
+        let p = expand_tilde(path);
+        let raw = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read --api-key-file {}: {e}", p.display()))?;
+        let trimmed = raw.trim();
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
+    }
+    if let Ok(env_k) = env::var("INFERTOP_API_KEY") {
+        let trimmed = env_k.trim();
+        if !trimmed.is_empty() {
+            return Ok(Some(trimmed.to_string()));
+        }
+    }
+    if let Some(k) = cfg_key.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok(Some(k.to_string()));
+    }
+    if let Some(path) = cfg_file {
+        let p = expand_tilde(path);
+        let raw = fs::read_to_string(&p)
+            .map_err(|e| format!("failed to read api_key_file {}: {e}", p.display()))?;
+        let trimmed = raw.trim();
+        return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
+    }
+    Ok(None)
+}
+
+fn poll_all(
+    trackers: &mut [TrackerState],
+    timeout: Duration,
+    start: Instant,
+    bearer: Option<&str>,
+) {
     let now = start.elapsed().as_secs_f64();
     if trackers.len() == 1 {
         let tr = &mut trackers[0];
-        let snap = poll_server(&tr.url, tr.backend.as_deref(), timeout);
+        let snap = poll_server(&tr.url, tr.backend.as_deref(), timeout, bearer);
         tr.update(snap, now);
         return;
     }
@@ -178,7 +240,7 @@ fn poll_all(trackers: &mut [TrackerState], timeout: Duration, start: Instant) {
     let snaps = thread::scope(|s| {
         let handles: Vec<_> = targets
             .into_iter()
-            .map(|(url, hint)| s.spawn(move || poll_server(&url, hint.as_deref(), timeout)))
+            .map(|(url, hint)| s.spawn(move || poll_server(&url, hint.as_deref(), timeout, bearer)))
             .collect();
         handles
             .into_iter()
@@ -214,6 +276,19 @@ fn main() -> ExitCode {
 
     let mut theme = match get_theme(theme_name, no_color) {
         Ok(t) => t,
+        Err(e) => {
+            eprintln!("infertop: {e}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let bearer = match resolve_bearer(
+        args.api_key.as_deref(),
+        args.api_key_file.as_deref(),
+        cfg.api_key.as_deref(),
+        cfg.api_key_file.as_deref(),
+    ) {
+        Ok(b) => b,
         Err(e) => {
             eprintln!("infertop: {e}");
             return ExitCode::from(2);
@@ -280,7 +355,7 @@ fn main() -> ExitCode {
     }
 
     if trackers[0].last_snapshot.is_none() {
-        poll_all(&mut trackers, timeout, start);
+        poll_all(&mut trackers, timeout, start, bearer.as_deref());
     }
 
     // One-time static metadata enrichment (SGLang /get_server_info, vLLM /v1/models Ctx)
@@ -288,7 +363,8 @@ fn main() -> ExitCode {
         if !tr.metadata_fetched {
             if let Some(ref backend) = tr.backend {
                 if matches!(backend.as_str(), "sglang" | "vllm") {
-                    let (sub, ctx) = fetch_static_metadata(&tr.url, backend, timeout);
+                    let (sub, ctx) =
+                        fetch_static_metadata(&tr.url, backend, timeout, bearer.as_deref());
                     tr.cached_subtitle = sub.clone();
                     tr.cached_max_ctx = ctx;
                     if let Some(ref mut snap) = tr.last_snapshot {
@@ -438,7 +514,7 @@ fn main() -> ExitCode {
         }
 
         if !redraw_now {
-            poll_all(&mut trackers, timeout, start);
+            poll_all(&mut trackers, timeout, start, bearer.as_deref());
         }
     }
 

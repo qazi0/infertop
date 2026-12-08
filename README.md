@@ -24,6 +24,7 @@ cargo install --git https://github.com/qazi0/infertop
 infertop                                        # auto-discover local/tunneled servers
 infertop --url 8123                             # monitor a single port or URL
 infertop --url 8123 --url 18000                 # monitor multiple targets
+infertop --url https://llm.example.com/v1 --api-key-file ~/.config/llm.key
 infertop --theme emerald                        # midnight (default), emerald, amber, mono
 infertop --compact --layout grid --interval 0.25
 infertop --once --no-color                      # single plain-text snapshot

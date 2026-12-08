@@ -278,6 +278,10 @@ tgi_request_mean_time_per_token_duration_count 1000.0
 fn test_config_and_discovery_helpers() {
     assert_eq!(normalize_url("8000"), "http://127.0.0.1:8000");
     assert_eq!(normalize_url("localhost:8123/"), "http://localhost:8123");
+    assert_eq!(
+        normalize_url("https://llm.example.com/v1/"),
+        "https://llm.example.com"
+    );
     assert_eq!(detect_metrics_backend("vllm:num_requests_running 1"), Some("vllm"));
     assert_eq!(detect_metrics_backend("sglang:token_usage 0.2"), Some("sglang"));
     assert_eq!(detect_metrics_backend("llamacpp:tokens_predicted_total 5"), Some("llamacpp"));
@@ -291,6 +295,7 @@ compact = true
 layout = "grid"
 urls = ["http://127.0.0.1:8123", "http://127.0.0.1:18000"]
 ports = [8000, 8123, 18000]
+api_key_file = "~/.config/llm.key"
 
 [titles]
 "http://127.0.0.1:8123" = "Splash M5 Pro"
@@ -302,6 +307,7 @@ ports = [8000, 8123, 18000]
     assert!(cfg.compact);
     assert_eq!(cfg.layout, "grid");
     assert_eq!(cfg.ports, vec![8000, 8123, 18000]);
+    assert_eq!(cfg.api_key_file.as_deref(), Some("~/.config/llm.key"));
     assert_eq!(cfg.titles.get("http://127.0.0.1:8123").map(String::as_str), Some("Splash M5 Pro"));
 }
 
