@@ -358,23 +358,32 @@ fn main() -> ExitCode {
         poll_all(&mut trackers, timeout, start, bearer.as_deref());
     }
 
-    // One-time static metadata enrichment (SGLang /get_server_info, vLLM /v1/models Ctx)
+    // One-time static metadata enrichment (SGLang /get_server_info, /v1/models name & Ctx)
     for tr in &mut trackers {
         if !tr.metadata_fetched {
             if let Some(ref backend) = tr.backend {
-                if matches!(backend.as_str(), "sglang" | "vllm") {
-                    let (sub, ctx) =
-                        fetch_static_metadata(&tr.url, backend, timeout, bearer.as_deref());
-                    tr.cached_subtitle = sub.clone();
-                    tr.cached_max_ctx = ctx;
+                let needs_model = tr
+                    .last_snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.model == "unknown");
+                if needs_model || matches!(backend.as_str(), "sglang" | "vllm") {
+                    let meta = fetch_static_metadata(&tr.url, backend, timeout, bearer.as_deref());
+                    tr.cached_model = meta.model.clone();
+                    tr.cached_subtitle = meta.subtitle.clone();
+                    tr.cached_max_ctx = meta.max_ctx;
                     if let Some(ref mut snap) = tr.last_snapshot {
+                        if snap.model == "unknown" {
+                            if let Some(m) = meta.model {
+                                snap.model = m;
+                            }
+                        }
                         if snap.subtitle_extra.is_empty() {
-                            if let Some(s) = sub {
+                            if let Some(s) = meta.subtitle {
                                 snap.subtitle_extra = s;
                             }
                         }
                         if snap.max_context_tokens.is_none() {
-                            snap.max_context_tokens = ctx;
+                            snap.max_context_tokens = meta.max_ctx;
                         }
                     }
                 }

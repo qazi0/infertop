@@ -241,16 +241,25 @@ pub fn poll_server(
     )
 }
 
-/// One-time static metadata fetch for backends whose `/metrics` omits device/context info.
-/// Returns `(subtitle_extra, max_context_tokens)`.
+/// Static metadata resolved once on startup for backends whose `/metrics` or `/slots`
+/// omits model name, device/spec info, or context size.
+#[derive(Debug, Default, Clone)]
+pub struct StaticMetadata {
+    pub model: Option<String>,
+    pub subtitle: Option<String>,
+    pub max_ctx: Option<u64>,
+}
+
+/// One-time static metadata fetch for backends whose `/metrics` omits model/device/context info.
 pub fn fetch_static_metadata(
     url: &str,
     backend: &str,
     timeout: Duration,
     bearer: Option<&str>,
-) -> (Option<String>, Option<u64>) {
+) -> StaticMetadata {
     let base = normalize_url(url);
     let short_timeout = timeout.min(Duration::from_millis(800));
+    let mut meta = StaticMetadata::default();
 
     if backend == "sglang" {
         if let Some(info) = http::get_json(&format!("{base}/get_server_info"), short_timeout, bearer) {
@@ -265,28 +274,50 @@ pub fn fetch_static_metadata(
                     parts.push(spec.to_string());
                 }
             }
-            let ctx = info
+            meta.subtitle = (!parts.is_empty()).then(|| parts.join(" | "));
+            meta.max_ctx = info
                 .get("context_length")
                 .and_then(Value::as_u64)
                 .or_else(|| info.get("max_total_tokens").and_then(Value::as_u64));
-            let sub = (!parts.is_empty()).then(|| parts.join(" | "));
-            return (sub, ctx);
+            meta.model = info
+                .get("served_model_name")
+                .and_then(Value::as_str)
+                .or_else(|| info.get("model_path").and_then(Value::as_str))
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+            return meta;
         }
     }
 
-    if matches!(backend, "vllm" | "sglang") {
+    if matches!(backend, "vllm" | "sglang" | "llamacpp" | "trtllm" | "tgi") {
         if let Some(models) = http::get_json(&format!("{base}/v1/models"), short_timeout, bearer) {
-            let ctx = models
+            let data_first = models
                 .get("data")
                 .and_then(Value::as_array)
-                .and_then(|a| a.first())
+                .and_then(|a| a.first());
+            let models_first = models
+                .get("models")
+                .and_then(Value::as_array)
+                .and_then(|a| a.first());
+
+            meta.model = data_first
+                .and_then(|m| m.get("id"))
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    models_first
+                        .and_then(|m| m.get("name").or_else(|| m.get("model")))
+                        .and_then(Value::as_str)
+                })
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned);
+
+            meta.max_ctx = data_first
                 .and_then(|m| m.get("max_model_len"))
                 .and_then(Value::as_u64);
-            return (None, ctx);
         }
     }
 
-    (None, None)
+    meta
 }
 
 pub fn discover_servers(ports: &[u16], host: &str, timeout: Duration) -> Vec<ServerSnapshot> {

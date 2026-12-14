@@ -119,6 +119,7 @@ pub struct TrackerState {
     pub live_tok_per_step: Option<f64>,
     pub history: VecDeque<f64>,
     pub last_snapshot: Option<ServerSnapshot>,
+    pub cached_model: Option<String>,
     pub cached_subtitle: Option<String>,
     pub cached_max_ctx: Option<u64>,
     pub metadata_fetched: bool,
@@ -143,6 +144,7 @@ impl TrackerState {
             live_tok_per_step: None,
             history: VecDeque::with_capacity(MAX_HISTORY),
             last_snapshot: None,
+            cached_model: None,
             cached_subtitle: None,
             cached_max_ctx: None,
             metadata_fetched: false,
@@ -164,6 +166,11 @@ impl TrackerState {
             self.push_history(0.0);
             // Apply one-time cached static metadata (e.g. SGLang /get_server_info or vLLM /v1/models Ctx)
         let mut snap = snap;
+        if snap.model == "unknown" {
+            if let Some(ref m) = self.cached_model {
+                snap.model = m.clone();
+            }
+        }
         if snap.subtitle_extra.is_empty() {
             if let Some(ref sub) = self.cached_subtitle {
                 snap.subtitle_extra = sub.clone();
@@ -294,6 +301,11 @@ impl TrackerState {
         self.push_history(self.smoothed_decode_tps);
         // Apply one-time cached static metadata (e.g. SGLang /get_server_info or vLLM /v1/models Ctx)
         let mut snap = snap;
+        if snap.model == "unknown" {
+            if let Some(ref m) = self.cached_model {
+                snap.model = m.clone();
+            }
+        }
         if snap.subtitle_extra.is_empty() {
             if let Some(ref sub) = self.cached_subtitle {
                 snap.subtitle_extra = sub.clone();

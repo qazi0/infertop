@@ -196,6 +196,45 @@ fn test_llamacpp_and_sglang_parsers() {
     assert_eq!(l_snap.kv_cache_detail, "(4,096 tok)");
     assert_eq!(l_snap.active_requests.len(), 1);
 
+    // Live llama-server build with prompt_tokens_cached_total + spec_decode_* + prefill slot
+    let live_llamacpp = r#"
+llamacpp:prompt_tokens_total 210772
+llamacpp:prompt_tokens_cached_total 6.48551e+06
+llamacpp:prompt_seconds_total 331.882
+llamacpp:tokens_predicted_total 51421
+llamacpp:tokens_predicted_seconds_total 660.63
+llamacpp:n_tokens_max 117946
+llamacpp:spec_decode_num_draft_tokens_total 69043
+llamacpp:spec_decode_num_accepted_tokens_total 37503
+llamacpp:spec_decode_num_drafts_total 13809
+llamacpp:predicted_tokens_seconds 0
+llamacpp:requests_processing 1
+llamacpp:requests_deferred 0
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="0"} 10686
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="1"} 8604
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="2"} 7127
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="3"} 5963
+llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="4"} 5123
+"#;
+    let live_slots = json!([{
+        "id": 0,
+        "n_ctx": 131072,
+        "is_processing": true,
+        "n_prompt_tokens": 24729,
+        "n_prompt_tokens_processed": 22654,
+        "next_token": [{"n_decoded": 0}]
+    }]);
+    let l2 = parse_llamacpp(Some(live_llamacpp), Some(&live_slots), "http://127.0.0.1:8000");
+    assert!(l2.prefix_cache_pct.unwrap() > 96.0);
+    assert_eq!(l2.prefix_cache_hits, Some(6_485_510));
+    assert_eq!(l2.spec_label, "Spec K=5");
+    assert!((l2.spec_accept_pct.unwrap() - 54.318).abs() < 0.05);
+    assert!((l2.spec_tok_per_step.unwrap() - 3.7158).abs() < 0.01);
+    assert!(l2.median_decode_tps.unwrap() > 77.0);
+    assert!(l2.kv_cache_pct.unwrap() > 17.0);
+    assert_eq!(l2.active_requests[0].phase, "prefill");
+    assert_eq!(l2.reported_decode_tps, None);
+
     let s_snap = parse_sglang_metrics(SAMPLE_SGLANG, "http://127.0.0.1:30000");
     assert_eq!(s_snap.model, "deepseek-r1-distill-32b");
     assert_eq!(s_snap.running_requests, 3);
