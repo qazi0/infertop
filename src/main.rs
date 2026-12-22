@@ -57,7 +57,7 @@ fn print_help() {
          \x20   --once                Render a single snapshot and exit\n\
          \x20   --no-color            Disable ANSI colors (also respects NO_COLOR)\n\
          \x20   --config <PATH>       Path to TOML config file\n\
-         \x20   --timeout <SECS>      HTTP poll timeout in seconds (default: 2.0)\n\
+         \x20   --timeout <SECS>      HTTP poll timeout in seconds (default: 4.0)\n\
          \x20   -V, --version         Print version\n\
          \x20   -h, --help            Print help"
     );
@@ -78,7 +78,7 @@ fn parse_args() -> Result<Option<CliArgs>, String> {
         config: None,
         api_key: None,
         api_key_file: None,
-        timeout: 2.0,
+        timeout: 4.0,
     };
 
     let mut iter = env::args().skip(1);
@@ -216,6 +216,43 @@ fn resolve_bearer(
         return Ok((!trimmed.is_empty()).then(|| trimmed.to_string()));
     }
     Ok(None)
+}
+
+fn enrich_static_metadata(trackers: &mut [TrackerState], timeout: Duration, bearer: Option<&str>) {
+    for tr in trackers {
+        if tr.metadata_fetched {
+            continue;
+        }
+        let Some(ref backend) = tr.backend else {
+            continue;
+        };
+        let needs_model = tr
+            .last_snapshot
+            .as_ref()
+            .is_some_and(|s| s.model == "unknown");
+        if needs_model || matches!(backend.as_str(), "sglang" | "vllm") {
+            let meta = fetch_static_metadata(&tr.url, backend, timeout, bearer);
+            tr.cached_model = meta.model.clone();
+            tr.cached_subtitle = meta.subtitle.clone();
+            tr.cached_max_ctx = meta.max_ctx;
+            if let Some(ref mut snap) = tr.last_snapshot {
+                if snap.model == "unknown" {
+                    if let Some(m) = meta.model {
+                        snap.model = m;
+                    }
+                }
+                if snap.subtitle_extra.is_empty() {
+                    if let Some(s) = meta.subtitle {
+                        snap.subtitle_extra = s;
+                    }
+                }
+                if snap.max_context_tokens.is_none() {
+                    snap.max_context_tokens = meta.max_ctx;
+                }
+            }
+        }
+        tr.metadata_fetched = true;
+    }
 }
 
 fn poll_all(
@@ -364,38 +401,7 @@ fn main() -> ExitCode {
     }
 
     // One-time static metadata enrichment (SGLang /get_server_info, /v1/models name & Ctx)
-    for tr in &mut trackers {
-        if !tr.metadata_fetched {
-            if let Some(ref backend) = tr.backend {
-                let needs_model = tr
-                    .last_snapshot
-                    .as_ref()
-                    .is_some_and(|s| s.model == "unknown");
-                if needs_model || matches!(backend.as_str(), "sglang" | "vllm") {
-                    let meta = fetch_static_metadata(&tr.url, backend, timeout, bearer.as_deref());
-                    tr.cached_model = meta.model.clone();
-                    tr.cached_subtitle = meta.subtitle.clone();
-                    tr.cached_max_ctx = meta.max_ctx;
-                    if let Some(ref mut snap) = tr.last_snapshot {
-                        if snap.model == "unknown" {
-                            if let Some(m) = meta.model {
-                                snap.model = m;
-                            }
-                        }
-                        if snap.subtitle_extra.is_empty() {
-                            if let Some(s) = meta.subtitle {
-                                snap.subtitle_extra = s;
-                            }
-                        }
-                        if snap.max_context_tokens.is_none() {
-                            snap.max_context_tokens = meta.max_ctx;
-                        }
-                    }
-                }
-            }
-            tr.metadata_fetched = true;
-        }
-    }
+    enrich_static_metadata(&mut trackers, timeout, bearer.as_deref());
 
     let render_frame = |trackers: &[TrackerState], theme, compact: bool, layout: &str| -> String {
         let (term_cols, _) = terminal_size();
@@ -529,6 +535,7 @@ fn main() -> ExitCode {
 
         if !redraw_now {
             poll_all(&mut trackers, timeout, start, bearer.as_deref());
+            enrich_static_metadata(&mut trackers, timeout, bearer.as_deref());
         }
     }
 

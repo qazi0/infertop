@@ -742,4 +742,54 @@ sglang:inter_token_latency_seconds_sum{model_name="m"} 10.0
     let card = render_card(&idle_tr, plain, None, false, 0.5, None).join("\n");
     assert!(card.contains("(Avg 200.0)"));
     assert!(card.contains("avg 0"));
+
+    // 5. Live ITL-delta burst handling:
+    // (a) Short streaming burst with lagged run_batch (d_batch == 0.0) inside 1.3s SSH poll
+    //     must report true ITL speed (352 tok/s), not wall-diluted 68.5 tok/s.
+    // (b) Heavy prefill + short decode burst (60K prefill, 91 decode, d_batch = 5.7s)
+    //     must report true ITL decode speed (350 tok/s), without prefill contamination.
+    // (c) Multi-stream concurrent load (wall 600 tok/s > per-stream ITL 150 tok/s)
+    //     keeps full aggregate wall throughput (600 tok/s).
+    // (d) Counter provenance switch (realtime -> completion-only) invalidates baseline cleanly.
+    let itl_frame = |dec: f64, pre: f64, rb: f64, itl_c: f64, itl_s: f64| {
+        format!(
+            r#"
+sglang:num_running_reqs{{tp_rank="0",model_name="m"}} 1.0
+sglang:realtime_tokens_total{{tp_rank="0",mode="decode",model_name="m"}} {dec}
+sglang:realtime_tokens_total{{tp_rank="0",mode="prefill_compute",model_name="m"}} {pre}
+sglang:scheduler_stage_seconds_total{{tp_rank="0",category="run_batch",model_name="m"}} {rb}
+sglang:inter_token_latency_seconds_count{{model_name="m"}} {itl_c}
+sglang:inter_token_latency_seconds_sum{{model_name="m"}} {itl_s}
+"#
+        )
+    };
+    let mut itr = TrackerState::new("http://127.0.0.1:18012", None);
+    itr.update(parse_sglang_metrics(&itl_frame(1000.0, 5000.0, 100.0, 1000.0, 5.0), "http://127.0.0.1:18012"), 10.0);
+    // (a) +89 decode, lagged d_batch=0.0, +88 ITL tokens in 0.25s -> 352.0 tok/s
+    itr.update(parse_sglang_metrics(&itl_frame(1089.0, 5030.0, 100.0, 1088.0, 5.25), "http://127.0.0.1:18012"), 11.3);
+    assert!((itr.live_decode_tps - 352.0).abs() < 1e-3);
+    // (b) +60000 prefill, +91 decode, d_batch=5.7s, +91 ITL tokens in 0.26s -> 350.0 tok/s
+    itr.update(parse_sglang_metrics(&itl_frame(1180.0, 65030.0, 105.7, 1179.0, 5.51), "http://127.0.0.1:18012"), 17.3);
+    assert!((itr.live_decode_tps - 350.0).abs() < 1e-3);
+    // (c) Multi-stream: +600 decode in 1.0s (wall=600) while per-stream ITL is 600 / 4.0s = 150 -> 600.0 tok/s
+    itr.update(parse_sglang_metrics(&itl_frame(1780.0, 65030.0, 106.7, 1779.0, 9.51), "http://127.0.0.1:18012"), 18.3);
+    assert!((itr.live_decode_tps - 600.0).abs() < 1e-3);
+    // (d) Provenance switch from realtime_tokens_total to completion-only generation_tokens_total -> 0.0
+    let comp_switch = r#"
+sglang:num_running_reqs{tp_rank="0",model_name="m"} 0.0
+sglang:generation_tokens_total{model_name="m"} 5000.0
+sglang:inter_token_latency_seconds_count{model_name="m"} 1779.0
+sglang:inter_token_latency_seconds_sum{model_name="m"} 9.51
+"#;
+    itr.update(parse_sglang_metrics(comp_switch, "http://127.0.0.1:18012"), 19.3);
+    assert_eq!(itr.live_decode_tps, 0.0);
+    // (e) Completion-only server actively streaming with d_gen=0 still reports live ITL speed
+    let comp_active = r#"
+sglang:num_running_reqs{tp_rank="0",model_name="m"} 1.0
+sglang:generation_tokens_total{model_name="m"} 5000.0
+sglang:inter_token_latency_seconds_count{model_name="m"} 1879.0
+sglang:inter_token_latency_seconds_sum{model_name="m"} 10.01
+"#;
+    itr.update(parse_sglang_metrics(comp_active, "http://127.0.0.1:18012"), 20.3);
+    assert!((itr.live_decode_tps - 200.0).abs() < 1e-3);
 }

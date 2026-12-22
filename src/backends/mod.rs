@@ -258,11 +258,10 @@ pub fn fetch_static_metadata(
     bearer: Option<&str>,
 ) -> StaticMetadata {
     let base = normalize_url(url);
-    let short_timeout = timeout.min(Duration::from_millis(800));
     let mut meta = StaticMetadata::default();
 
     if backend == "sglang" {
-        if let Some(info) = http::get_json(&format!("{base}/get_server_info"), short_timeout, bearer) {
+        if let Some(info) = http::get_json(&format!("{base}/get_server_info"), timeout, bearer) {
             let mut parts = Vec::new();
             if let Some(dev) = info.get("device").and_then(Value::as_str) {
                 let dev_up = dev.to_ascii_uppercase();
@@ -290,7 +289,7 @@ pub fn fetch_static_metadata(
     }
 
     if matches!(backend, "vllm" | "sglang" | "llamacpp" | "trtllm" | "tgi") {
-        if let Some(models) = http::get_json(&format!("{base}/v1/models"), short_timeout, bearer) {
+        if let Some(models) = http::get_json(&format!("{base}/v1/models"), timeout, bearer) {
             let data_first = models
                 .get("data")
                 .and_then(Value::as_array)

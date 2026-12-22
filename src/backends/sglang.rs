@@ -80,9 +80,10 @@ pub fn parse_sglang_metrics(text: &str, url: &str) -> ServerSnapshot {
     }
 
     snap.generation_tokens_total = rt_decode.or_else(|| doc.sum("sglang:generation_tokens_total"));
+    snap.gen_counter_realtime = rt_decode.is_some();
     snap.prompt_tokens_total = rt_prefill.or_else(|| doc.sum("sglang:prompt_tokens_total"));
-    // Only enable active-burst timing when realtime decode tokens and run_batch seconds come from
-    // the exact same single worker (prevents multi-DP worker-time summation or completion-counter spikes).
+    // Only enable run_batch fallback timing when realtime decode tokens and run_batch seconds
+    // come from the exact same single worker (prevents multi-DP or completion-counter spikes).
     if rt_decode.is_some()
         && rt_decode_workers.len() == 1
         && run_batch_workers.len() == 1
@@ -93,11 +94,14 @@ pub fn parse_sglang_metrics(text: &str, url: &str) -> ServerSnapshot {
     snap.total_gen_tokens = snap.generation_tokens_total.map(|v| v.max(0.0) as u64);
     snap.reported_decode_tps = doc.sum("sglang:gen_throughput").filter(|&v| v > 0.0);
 
-    // Process-lifetime mean decode speed from inter-token latency histogram (shown when idle before peak)
+    // Inter-token latency histogram updates live on every streaming token without run_batch lag
+    // or prefill contamination; deltas measure burst decode speed, while lifetime ratio gives idle Avg.
     if let (Some(itl_cnt), Some(itl_sum)) = (
         doc.sum("sglang:inter_token_latency_seconds_count"),
         doc.sum("sglang:inter_token_latency_seconds_sum"),
     ) {
+        snap.itl_count_total = Some(itl_cnt);
+        snap.itl_seconds_total = Some(itl_sum);
         if itl_cnt > 0.0 && itl_sum > 0.0 {
             snap.median_decode_tps = Some(itl_cnt / itl_sum);
         }
