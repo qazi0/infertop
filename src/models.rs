@@ -19,8 +19,11 @@ pub struct ServerSnapshot {
     pub subtitle_extra: String,
 
     pub generation_tokens_total: Option<f64>,
+    pub gen_counter_realtime: bool,
     pub prompt_tokens_total: Option<f64>,
     pub batch_seconds_total: Option<f64>,
+    pub itl_count_total: Option<f64>,
+    pub itl_seconds_total: Option<f64>,
     pub itl_samples: Option<u64>,
 
     pub reported_decode_tps: Option<f64>,
@@ -63,8 +66,11 @@ impl ServerSnapshot {
             model: "unknown".to_string(),
             subtitle_extra: String::new(),
             generation_tokens_total: None,
+            gen_counter_realtime: false,
             prompt_tokens_total: None,
             batch_seconds_total: None,
+            itl_count_total: None,
+            itl_seconds_total: None,
             itl_samples: None,
             reported_decode_tps: None,
             reported_prefill_tps: None,
@@ -110,8 +116,11 @@ pub struct TrackerState {
     pub title: Option<String>,
     prev_t: Option<f64>,
     prev_gen_total: Option<f64>,
+    prev_gen_realtime: Option<bool>,
     prev_prompt_total: Option<f64>,
     prev_batch_seconds: Option<f64>,
+    prev_itl_count: Option<f64>,
+    prev_itl_seconds: Option<f64>,
     prev_itl_samples: Option<u64>,
     consecutive_errors: u32,
     pub stale: bool,
@@ -138,8 +147,11 @@ impl TrackerState {
             title,
             prev_t: None,
             prev_gen_total: None,
+            prev_gen_realtime: None,
             prev_prompt_total: None,
             prev_batch_seconds: None,
+            prev_itl_count: None,
+            prev_itl_seconds: None,
             prev_itl_samples: None,
             consecutive_errors: 0,
             stale: false,
@@ -250,9 +262,16 @@ impl TrackerState {
             self.prev_itl_samples = Some(samples);
         }
 
-        let d_gen_opt = match (snap.generation_tokens_total, self.prev_gen_total) {
-            (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
-            _ => None,
+        let same_gen_source = self
+            .prev_gen_realtime
+            .is_none_or(|prev_rt| prev_rt == snap.gen_counter_realtime);
+        let d_gen_opt = if same_gen_source {
+            match (snap.generation_tokens_total, self.prev_gen_total) {
+                (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
+                _ => None,
+            }
+        } else {
+            None
         };
         let d_prompt_opt = match (snap.prompt_tokens_total, self.prev_prompt_total) {
             (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
@@ -261,6 +280,31 @@ impl TrackerState {
         let d_batch_opt = match (snap.batch_seconds_total, self.prev_batch_seconds) {
             (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
             _ => None,
+        };
+        enum ItlDelta {
+            Absent,
+            Insufficient,
+            Rate(f64),
+        }
+        let itl_delta = match (
+            snap.itl_count_total,
+            self.prev_itl_count,
+            snap.itl_seconds_total,
+            self.prev_itl_seconds,
+        ) {
+            (Some(c), Some(pc), Some(s), Some(ps)) if c >= pc && s >= ps => {
+                let dc = c - pc;
+                let ds = s - ps;
+                if dc == 0.0 {
+                    ItlDelta::Absent
+                } else if dc >= 5.0 && ds >= 0.02 {
+                    // Require >= 5 ITL tokens and >= 20ms total ITL to avoid single-step noise
+                    ItlDelta::Rate(dc / ds)
+                } else {
+                    ItlDelta::Insufficient
+                }
+            }
+            _ => ItlDelta::Absent,
         };
         let prompt_not_reset = snap
             .prompt_tokens_total
@@ -283,15 +327,36 @@ impl TrackerState {
             if let Some(d_gen) = d_gen_opt {
                 if dt > 0.0 {
                     let wall_tps = d_gen / dt;
-                    // On single-worker SGLang over SSH tunnels, a sub-second DFLASH burst inside
-                    // a 1.3s poll gap gets diluted by idle time; divide by active run_batch seconds
-                    // when aligned realtime counters show a non-trivial active burst (< 90% of dt).
-                    if snap.backend == "sglang" && d_gen > 0.0 && prompt_not_reset {
-                        if let Some(d_batch) = d_batch_opt {
-                            if d_batch >= 0.05 && d_batch < dt * 0.90 {
-                                d_gen / d_batch
-                            } else {
-                                wall_tps
+                    if snap.backend == "sglang" {
+                        if d_gen > 0.0 {
+                            // Prefer live ITL histogram deltas (zero flush lag, zero prefill
+                            // contamination, multi-DP safe); keep aggregate wall_tps when higher
+                            // (multi-stream concurrency > 1). Fall back to single-worker run_batch
+                            // only when ITL did not advance at all (non-streaming bursts).
+                            match itl_delta {
+                                ItlDelta::Rate(itl_tps) => wall_tps.max(itl_tps),
+                                ItlDelta::Insufficient => wall_tps,
+                                ItlDelta::Absent => {
+                                    if prompt_not_reset {
+                                        if let Some(d_batch) = d_batch_opt {
+                                            if d_batch >= 0.05 && d_batch < dt * 0.90 {
+                                                d_gen / d_batch
+                                            } else {
+                                                wall_tps
+                                            }
+                                        } else {
+                                            wall_tps
+                                        }
+                                    } else {
+                                        wall_tps
+                                    }
+                                }
+                            }
+                        } else if !snap.gen_counter_realtime && snap.running_requests > 0 {
+                            // Older SGLang without realtime_tokens_total: stream live ITL speed while active
+                            match itl_delta {
+                                ItlDelta::Rate(itl_tps) => itl_tps,
+                                _ => 0.0,
                             }
                         } else {
                             wall_tps
@@ -303,7 +368,7 @@ impl TrackerState {
                     snap.reported_decode_tps.unwrap_or(0.0).max(0.0)
                 }
             } else if self.prev_gen_total.is_some() {
-                // Counter reset on server restart
+                // Counter reset on server restart or counter provenance switch
                 0.0
             } else {
                 snap.reported_decode_tps.unwrap_or(0.0).max(0.0)
@@ -335,8 +400,11 @@ impl TrackerState {
 
         // Always sync counter baselines on healthy ticks so missing metrics clear stale baselines
         self.prev_gen_total = snap.generation_tokens_total;
+        self.prev_gen_realtime = snap.generation_tokens_total.map(|_| snap.gen_counter_realtime);
         self.prev_batch_seconds = snap.batch_seconds_total;
         self.prev_prompt_total = snap.prompt_tokens_total;
+        self.prev_itl_count = snap.itl_count_total;
+        self.prev_itl_seconds = snap.itl_seconds_total;
 
         self.prev_t = Some(now);
         self.live_decode_tps = decode_tps;
