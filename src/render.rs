@@ -334,7 +334,9 @@ pub fn render_card(
 
     let is_active =
         snap.running_requests > 0 || state.live_decode_tps > 0.5 || state.live_prefill_tps > 1.0;
-    let (pill_txt, pill_col) = if snap.notice.is_some() {
+    let (pill_txt, pill_col) = if state.stale {
+        ("○ RETRYING", t.warn)
+    } else if snap.notice.is_some() {
         ("● ONLINE", t.accent)
     } else if is_active {
         ("● GENERATING", t.ok)
@@ -483,7 +485,7 @@ pub fn render_card(
         let avg_tps = if !active_samples.is_empty() {
             active_samples.iter().sum::<f64>() / (active_samples.len() as f64)
         } else {
-            snap.median_decode_tps.unwrap_or(0.0)
+            0.0
         };
         let lbl = format!("History ({window_s}s)");
         let avg_lbl = format!("avg {avg_tps:.0}");

@@ -20,6 +20,7 @@ pub struct ServerSnapshot {
 
     pub generation_tokens_total: Option<f64>,
     pub prompt_tokens_total: Option<f64>,
+    pub batch_seconds_total: Option<f64>,
     pub itl_samples: Option<u64>,
 
     pub reported_decode_tps: Option<f64>,
@@ -63,6 +64,7 @@ impl ServerSnapshot {
             subtitle_extra: String::new(),
             generation_tokens_total: None,
             prompt_tokens_total: None,
+            batch_seconds_total: None,
             itl_samples: None,
             reported_decode_tps: None,
             reported_prefill_tps: None,
@@ -109,7 +111,10 @@ pub struct TrackerState {
     prev_t: Option<f64>,
     prev_gen_total: Option<f64>,
     prev_prompt_total: Option<f64>,
+    prev_batch_seconds: Option<f64>,
     prev_itl_samples: Option<u64>,
+    consecutive_errors: u32,
+    pub stale: bool,
     prev_req_state: HashMap<String, (u64, Option<f64>)>,
     pub session_gen_tokens: u64,
     pub live_decode_tps: f64,
@@ -134,7 +139,10 @@ impl TrackerState {
             prev_t: None,
             prev_gen_total: None,
             prev_prompt_total: None,
+            prev_batch_seconds: None,
             prev_itl_samples: None,
+            consecutive_errors: 0,
+            stale: false,
             prev_req_state: HashMap::new(),
             session_gen_tokens: 0,
             live_decode_tps: 0.0,
@@ -160,28 +168,42 @@ impl TrackerState {
 
     pub fn update(&mut self, snap: ServerSnapshot, now: f64) {
         if snap.error.is_some() {
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+            // Tolerate a single transient HTTP 500/timeout tick without flashing OFFLINE,
+            // while marking the displayed snapshot stale so the UI shows a retry indicator.
+            if self.consecutive_errors == 1
+                && self
+                    .last_snapshot
+                    .as_ref()
+                    .is_some_and(|prev| prev.error.is_none())
+            {
+                self.stale = true;
+                return;
+            }
+            self.stale = false;
             self.live_decode_tps = 0.0;
             self.smoothed_decode_tps = 0.0;
             self.live_prefill_tps = 0.0;
             self.push_history(0.0);
-            // Apply one-time cached static metadata (e.g. SGLang /get_server_info or vLLM /v1/models Ctx)
-        let mut snap = snap;
-        if snap.model == "unknown" {
-            if let Some(ref m) = self.cached_model {
-                snap.model = m.clone();
+            let mut snap = snap;
+            if snap.model == "unknown" {
+                if let Some(ref m) = self.cached_model {
+                    snap.model = m.clone();
+                }
             }
-        }
-        if snap.subtitle_extra.is_empty() {
-            if let Some(ref sub) = self.cached_subtitle {
-                snap.subtitle_extra = sub.clone();
+            if snap.subtitle_extra.is_empty() {
+                if let Some(ref sub) = self.cached_subtitle {
+                    snap.subtitle_extra = sub.clone();
+                }
             }
-        }
-        if snap.max_context_tokens.is_none() {
-            snap.max_context_tokens = self.cached_max_ctx;
-        }
-        self.last_snapshot = Some(snap);
+            if snap.max_context_tokens.is_none() {
+                snap.max_context_tokens = self.cached_max_ctx;
+            }
+            self.last_snapshot = Some(snap);
             return;
         }
+        self.consecutive_errors = 0;
+        self.stale = false;
 
         // Keep backend_hint unset on notice-only (/v1/models) snapshots so we auto-upgrade if /metrics appears later
         if snap.notice.is_none() {
@@ -228,6 +250,23 @@ impl TrackerState {
             self.prev_itl_samples = Some(samples);
         }
 
+        let d_gen_opt = match (snap.generation_tokens_total, self.prev_gen_total) {
+            (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
+            _ => None,
+        };
+        let d_prompt_opt = match (snap.prompt_tokens_total, self.prev_prompt_total) {
+            (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
+            _ => None,
+        };
+        let d_batch_opt = match (snap.batch_seconds_total, self.prev_batch_seconds) {
+            (Some(cur), Some(prev)) if cur >= prev => Some(cur - prev),
+            _ => None,
+        };
+        let prompt_not_reset = snap
+            .prompt_tokens_total
+            .zip(self.prev_prompt_total)
+            .is_none_or(|(cur, prev)| cur >= prev);
+
         let decode_tps = if snap.backend == "splash" && !snap.active_requests.is_empty() {
             if used_age_ms {
                 age_tps_sum
@@ -240,13 +279,32 @@ impl TrackerState {
             } else {
                 0.0
             }
-        } else if let Some(gen_tot) = snap.generation_tokens_total {
-            if dt > 0.0 {
-                if let Some(prev_g) = self.prev_gen_total {
-                    (gen_tot - prev_g).max(0.0) / dt
+        } else if snap.generation_tokens_total.is_some() {
+            if let Some(d_gen) = d_gen_opt {
+                if dt > 0.0 {
+                    let wall_tps = d_gen / dt;
+                    // On single-worker SGLang over SSH tunnels, a sub-second DFLASH burst inside
+                    // a 1.3s poll gap gets diluted by idle time; divide by active run_batch seconds
+                    // when aligned realtime counters show a non-trivial active burst (< 90% of dt).
+                    if snap.backend == "sglang" && d_gen > 0.0 && prompt_not_reset {
+                        if let Some(d_batch) = d_batch_opt {
+                            if d_batch >= 0.05 && d_batch < dt * 0.90 {
+                                d_gen / d_batch
+                            } else {
+                                wall_tps
+                            }
+                        } else {
+                            wall_tps
+                        }
+                    } else {
+                        wall_tps
+                    }
                 } else {
                     snap.reported_decode_tps.unwrap_or(0.0).max(0.0)
                 }
+            } else if self.prev_gen_total.is_some() {
+                // Counter reset on server restart
+                0.0
             } else {
                 snap.reported_decode_tps.unwrap_or(0.0).max(0.0)
             }
@@ -262,25 +320,23 @@ impl TrackerState {
             0.0
         };
 
-        if let Some(gen_tot) = snap.generation_tokens_total {
-            self.prev_gen_total = Some(gen_tot);
-        }
-
-        let prefill_tps = if let Some(prompt_tot) = snap.prompt_tokens_total {
-            let rate = if dt > 0.0 {
-                if let Some(prev_p) = self.prev_prompt_total {
-                    (prompt_tot - prev_p).max(0.0) / dt
-                } else {
-                    snap.reported_prefill_tps.unwrap_or(0.0).max(0.0)
-                }
+        let prefill_tps = if let Some(d_prompt) = d_prompt_opt {
+            if dt > 0.0 {
+                d_prompt / dt
             } else {
                 snap.reported_prefill_tps.unwrap_or(0.0).max(0.0)
-            };
-            self.prev_prompt_total = Some(prompt_tot);
-            rate
+            }
+        } else if snap.prompt_tokens_total.is_some() && self.prev_prompt_total.is_some() {
+            // Counter reset on server restart
+            0.0
         } else {
             snap.reported_prefill_tps.unwrap_or(0.0).max(0.0)
         };
+
+        // Always sync counter baselines on healthy ticks so missing metrics clear stale baselines
+        self.prev_gen_total = snap.generation_tokens_total;
+        self.prev_batch_seconds = snap.batch_seconds_total;
+        self.prev_prompt_total = snap.prompt_tokens_total;
 
         self.prev_t = Some(now);
         self.live_decode_tps = decode_tps;
