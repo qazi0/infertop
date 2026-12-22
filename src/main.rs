@@ -224,10 +224,10 @@ fn poll_all(
     start: Instant,
     bearer: Option<&str>,
 ) {
-    let now = start.elapsed().as_secs_f64();
     if trackers.len() == 1 {
         let tr = &mut trackers[0];
         let snap = poll_server(&tr.url, tr.backend.as_deref(), timeout, bearer);
+        let now = start.elapsed().as_secs_f64();
         tr.update(snap, now);
         return;
     }
@@ -237,10 +237,15 @@ fn poll_all(
         .map(|tr| (tr.url.clone(), tr.backend.clone()))
         .collect();
 
-    let snaps = thread::scope(|s| {
+    let results = thread::scope(|s| {
         let handles: Vec<_> = targets
             .into_iter()
-            .map(|(url, hint)| s.spawn(move || poll_server(&url, hint.as_deref(), timeout, bearer)))
+            .map(|(url, hint)| {
+                s.spawn(move || {
+                    let snap = poll_server(&url, hint.as_deref(), timeout, bearer);
+                    (snap, start.elapsed().as_secs_f64())
+                })
+            })
             .collect();
         handles
             .into_iter()
@@ -248,7 +253,7 @@ fn poll_all(
             .collect::<Vec<_>>()
     });
 
-    for (tr, snap) in trackers.iter_mut().zip(snaps) {
+    for (tr, (snap, now)) in trackers.iter_mut().zip(results) {
         tr.update(snap, now);
     }
 }

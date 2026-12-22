@@ -137,16 +137,14 @@ pub fn parse_llamacpp(
                     .and_then(Value::as_u64)
                     .or_else(|| obj.get("n_decoded").and_then(Value::as_u64))
                     .unwrap_or(0);
-                let prompt_total = obj.get("n_prompt_tokens").and_then(Value::as_u64);
                 let prompt_proc = obj
                     .get("n_prompt_tokens_processed")
                     .and_then(Value::as_u64)
                     .or_else(|| obj.get("n_past").and_then(Value::as_u64))
                     .unwrap_or(0);
-                let in_prefill = match prompt_total {
-                    Some(pt) if pt > 0 && prompt_proc < pt => true,
-                    _ => gen_n == 0,
-                };
+                // Once tokens are being decoded (gen_n > 0), the slot is in decode even if
+                // prompt cache hits left n_prompt_tokens_processed < n_prompt_tokens.
+                let in_prefill = gen_n == 0;
                 active_kv_tokens += prompt_proc + gen_n;
 
                 let sid = match obj.get("id") {

@@ -1,3 +1,8 @@
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::thread;
+use std::time::{Duration, Instant};
+
 use serde_json::json;
 
 use infertop::backends::infernix::parse_infernix_metrics;
@@ -10,6 +15,7 @@ use infertop::backends::trtllm::parse_trtllm_metrics;
 use infertop::backends::vllm::parse_vllm_metrics;
 use infertop::backends::{detect_metrics_backend, normalize_url, parse_openai_models};
 use infertop::config::parse_config_toml;
+use infertop::http;
 use infertop::models::{ServerSnapshot, TrackerState};
 use infertop::render::{
     char_width, compose_cards, display_width, render_card, resolve_layout, strip_ansi,
@@ -235,25 +241,80 @@ llamacpp:spec_decode_num_accepted_tokens_per_pos_total{position="4"} 5123
     assert_eq!(l2.active_requests[0].phase, "prefill");
     assert_eq!(l2.reported_decode_tps, None);
 
+    // Cached prompt leaves n_prompt_tokens_processed < n_prompt_tokens while decoding (n_decoded > 0)
+    let cached_decode_slots = json!([{
+        "id": 0,
+        "n_ctx": 131072,
+        "is_processing": true,
+        "n_prompt_tokens": 24729,
+        "n_prompt_tokens_processed": 22654,
+        "next_token": [{"n_decoded": 523}]
+    }]);
+    let l3 = parse_llamacpp(Some(live_llamacpp), Some(&cached_decode_slots), "http://127.0.0.1:8000");
+    assert_eq!(l3.active_requests[0].phase, "decode");
+    assert_eq!(l3.active_requests[0].generated_tokens, 523);
+
     let s_snap = parse_sglang_metrics(SAMPLE_SGLANG, "http://127.0.0.1:30000");
     assert_eq!(s_snap.model, "deepseek-r1-distill-32b");
     assert_eq!(s_snap.running_requests, 3);
     assert!((s_snap.prefix_cache_pct.unwrap() - 68.5).abs() < 1e-6);
     assert!((s_snap.spec_accept_pct.unwrap() - 72.0).abs() < 1e-6);
 
-    // SGLang realtime_tokens_total preferred over completion-only generation_tokens_total
+    // SGLang realtime_tokens_total, prefill_cache hits, ITL avg, and run_batch active burst timing
     let sglang_rt = r#"
 sglang:num_running_reqs{model_name="qwen4-35b-a3b-fp8"} 1.0
 sglang:generation_tokens_total{model_name="qwen4-35b-a3b-fp8"} 44.0
 sglang:realtime_tokens_total{mode="decode",model_name="qwen4-35b-a3b-fp8"} 31562.0
 sglang:realtime_tokens_total{mode="prefill_compute",model_name="qwen4-35b-a3b-fp8"} 36835.0
+sglang:realtime_tokens_total{mode="prefill_cache",model_name="qwen4-35b-a3b-fp8"} 24711808.0
+sglang:scheduler_stage_seconds_total{category="run_batch",model_name="qwen4-35b-a3b-fp8"} 800.0
+sglang:inter_token_latency_seconds_count{model_name="qwen4-35b-a3b-fp8"} 356000.0
+sglang:inter_token_latency_seconds_sum{model_name="qwen4-35b-a3b-fp8"} 1780.0
 sglang:gen_throughput{model_name="qwen4-35b-a3b-fp8"} 163.7
 "#;
     let rt_snap = parse_sglang_metrics(sglang_rt, "http://127.0.0.1:18000");
     assert_eq!(rt_snap.generation_tokens_total, Some(31562.0));
     assert_eq!(rt_snap.prompt_tokens_total, Some(36835.0));
     assert_eq!(rt_snap.total_gen_tokens, Some(31562));
+    assert_eq!(rt_snap.prefix_cache_hits, Some(24_711_808));
+    assert_eq!(rt_snap.batch_seconds_total, Some(800.0));
+    assert!((rt_snap.median_decode_tps.unwrap() - 200.0).abs() < 1e-6);
     assert_eq!(rt_snap.reported_decode_tps, Some(163.7));
+
+    // A 0.30s decode burst (+120 tokens) inside a 1.50s SSH poll gap should report true 400 tok/s, not 80 tok/s
+    let mut sgl_tr = TrackerState::new("http://127.0.0.1:18012", None);
+    sgl_tr.update(rt_snap, 10.0);
+    let sglang_rt2 = sglang_rt
+        .replace("31562.0", "31682.0")
+        .replace("800.0", "800.3");
+    sgl_tr.update(parse_sglang_metrics(&sglang_rt2, "http://127.0.0.1:18012"), 11.5);
+    assert!((sgl_tr.live_decode_tps - 400.0).abs() < 1e-3);
+
+    // 1-tick transient error preserves previous healthy snapshot with stale flag;
+    // next healthy tick recovers cleanly with dt spanning the skipped tick.
+    let mut rec_tr = TrackerState::new("http://127.0.0.1:18012", None);
+    let r0 = parse_sglang_metrics(sglang_rt, "http://127.0.0.1:18012");
+    rec_tr.update(r0, 10.0);
+    rec_tr.update(ServerSnapshot::with_error("sglang", "http://127.0.0.1:18012", "unreachable"), 11.0);
+    assert!(rec_tr.stale);
+    assert!(rec_tr.last_snapshot.as_ref().unwrap().error.is_none());
+    let retrying_card = render_card(&rec_tr, get_theme("midnight", true).unwrap(), None, false, 0.5, None).join("\n");
+    assert!(retrying_card.contains("RETRYING"));
+    // Recovery after 2.0s total elapsed with continuous batch (d_batch = 1.9s >= 0.90 * 2.0s) -> exact 200 tok/s
+    let r2_text = sglang_rt
+        .replace("31562.0", "31962.0")
+        .replace("800.0", "801.9");
+    rec_tr.update(parse_sglang_metrics(&r2_text, "http://127.0.0.1:18012"), 12.0);
+    assert!(!rec_tr.stale);
+    assert!((rec_tr.live_decode_tps - 200.0).abs() < 1e-3);
+
+    // 2nd consecutive error transitions to OFFLINE
+    sgl_tr.update(ServerSnapshot::with_error("sglang", "http://127.0.0.1:18012", "unreachable"), 12.5);
+    assert!(sgl_tr.stale);
+    assert!(sgl_tr.last_snapshot.as_ref().unwrap().error.is_none());
+    sgl_tr.update(ServerSnapshot::with_error("sglang", "http://127.0.0.1:18012", "unreachable"), 13.5);
+    assert!(!sgl_tr.stale);
+    assert!(sgl_tr.last_snapshot.as_ref().unwrap().error.is_some());
 
     // SGLang without --enable-metrics detected via /v1/models fallback
     let models_json = json!({
@@ -455,4 +516,230 @@ fn test_ui_glyphs_and_border_alignment() {
         assert!(rendered.contains("Peak 210.4"));
         assert!(!rendered.contains("max 210"));
     }
+}
+
+fn spawn_mock_http(chunks: Vec<(Duration, Vec<u8>)>, hold_open: Duration) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+    let port = listener.local_addr().unwrap().port();
+    let handle = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            for (delay, data) in chunks {
+                if !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                if stream.write_all(&data).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+            if !hold_open.is_zero() {
+                thread::sleep(hold_open);
+            }
+        }
+    });
+    (format!("http://127.0.0.1:{port}/metrics"), handle)
+}
+
+#[test]
+fn test_http_framing_and_truncation_safety() {
+    // 1. Complete Content-Length returns immediately without waiting for slow remote FIN
+    let (url, h) = spawn_mock_http(
+        vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello".to_vec())],
+        Duration::from_millis(600),
+    );
+    let t0 = Instant::now();
+    let res = http::get_text(&url, Duration::from_secs(2), None);
+    assert_eq!(res.as_deref(), Some("hello"));
+    assert!(t0.elapsed() < Duration::from_millis(300), "stalled waiting for FIN");
+    let _ = h.join();
+
+    // 2. Fragmented headers across multiple TCP writes
+    let (url, h) = spawn_mock_http(
+        vec![
+            (Duration::ZERO, b"HTTP/1.1 200 ".to_vec()),
+            (Duration::from_millis(10), b"OK\r\nContent-Le".to_vec()),
+            (Duration::from_millis(10), b"ngth: 4\r\n\r\nbo".to_vec()),
+            (Duration::from_millis(10), b"dy".to_vec()),
+        ],
+        Duration::ZERO,
+    );
+    assert_eq!(http::get_text(&url, Duration::from_secs(2), None).as_deref(), Some("body"));
+    let _ = h.join();
+
+    // 3. Transfer-Encoding: chunked overrides short Content-Length across delayed TCP writes
+    // and handles chunk extensions + trailers without waiting for FIN
+    let (url, h) = spawn_mock_http(
+        vec![
+            (
+                Duration::ZERO,
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n5;ext=1\r\nhello\r\n"
+                    .to_vec(),
+            ),
+            (
+                Duration::from_millis(20),
+                b"6\r\n world\r\n0;last=yes\r\nX-Trailer: ok\r\n\r\n".to_vec(),
+            ),
+        ],
+        Duration::from_millis(500),
+    );
+    let t0 = Instant::now();
+    let res = http::get_text(&url, Duration::from_secs(2), None);
+    assert_eq!(res.as_deref(), Some("hello world"));
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    let _ = h.join();
+
+    // 4. Premature EOF before Content-Length bytes arrive must fail (no silent truncation)
+    let (url, h) = spawn_mock_http(
+        vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_vec())],
+        Duration::ZERO,
+    );
+    assert_eq!(http::get_text(&url, Duration::from_secs(2), None), None);
+    let _ = h.join();
+
+    // 5. Mid-body timeout before Content-Length bytes arrive must fail
+    let (url, h) = spawn_mock_http(
+        vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\npartial".to_vec())],
+        Duration::from_millis(400),
+    );
+    assert_eq!(http::get_text(&url, Duration::from_millis(120), None), None);
+    let _ = h.join();
+
+    // 6. Premature EOF mid-chunked body (missing zero chunk) must fail
+    let (url, h) = spawn_mock_http(
+        vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n".to_vec())],
+        Duration::ZERO,
+    );
+    assert_eq!(http::get_text(&url, Duration::from_secs(2), None), None);
+    let _ = h.join();
+
+    // 7. Malformed chunk delimiter must fail immediately
+    let (url, h) = spawn_mock_http(
+        vec![(Duration::ZERO, b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhelloXX0\r\n\r\n".to_vec())],
+        Duration::from_millis(500),
+    );
+    let t0 = Instant::now();
+    assert_eq!(http::get_text(&url, Duration::from_secs(2), None), None);
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    let _ = h.join();
+
+    // 8. 103 Early Hints followed by 200 OK skips informational headers cleanly
+    let (url, h) = spawn_mock_http(
+        vec![(
+            Duration::ZERO,
+            b"HTTP/1.1 103 Early Hints\r\nLink: </style.css>; rel=preload\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec(),
+        )],
+        Duration::ZERO,
+    );
+    assert_eq!(http::get_text(&url, Duration::from_secs(2), None).as_deref(), Some("ok"));
+    let _ = h.join();
+
+    // 9. 204 No Content returns immediately without waiting for FIN
+    let (url, h) = spawn_mock_http(
+        vec![(Duration::ZERO, b"HTTP/1.1 204 No Content\r\n\r\n".to_vec())],
+        Duration::from_millis(500),
+    );
+    let t0 = Instant::now();
+    assert_eq!(http::get_text(&url, Duration::from_secs(2), None).as_deref(), Some(""));
+    assert!(t0.elapsed() < Duration::from_millis(300));
+    let _ = h.join();
+}
+
+#[test]
+fn test_sglang_edge_cases_and_burst_safety() {
+    // 1. Multi-worker DP disables burst batch timing (avoids dividing aggregate tokens by summed worker-seconds)
+    let dp_t0 = r#"
+sglang:realtime_tokens_total{dp_rank="0",tp_rank="0",mode="decode",model_name="m"} 1000.0
+sglang:realtime_tokens_total{dp_rank="1",tp_rank="0",mode="decode",model_name="m"} 1000.0
+sglang:scheduler_stage_seconds_total{dp_rank="0",tp_rank="0",category="run_batch",model_name="m"} 10.0
+sglang:scheduler_stage_seconds_total{dp_rank="1",tp_rank="0",category="run_batch",model_name="m"} 10.0
+sglang:gen_throughput{dp_rank="0",tp_rank="0",model_name="m"} 400.0
+"#;
+    let dp_t1 = r#"
+sglang:realtime_tokens_total{dp_rank="0",tp_rank="0",mode="decode",model_name="m"} 1120.0
+sglang:realtime_tokens_total{dp_rank="1",tp_rank="0",mode="decode",model_name="m"} 1120.0
+sglang:scheduler_stage_seconds_total{dp_rank="0",tp_rank="0",category="run_batch",model_name="m"} 10.3
+sglang:scheduler_stage_seconds_total{dp_rank="1",tp_rank="0",category="run_batch",model_name="m"} 10.3
+sglang:gen_throughput{dp_rank="0",tp_rank="0",model_name="m"} 400.0
+"#;
+    let s0 = parse_sglang_metrics(dp_t0, "http://127.0.0.1:18012");
+    assert_eq!(s0.batch_seconds_total, None);
+    let mut tr = TrackerState::new("http://127.0.0.1:18012", None);
+    tr.update(s0, 10.0);
+    tr.update(parse_sglang_metrics(dp_t1, "http://127.0.0.1:18012"), 11.5);
+    // Uses aggregate wall rate 240 / 1.5 = 160.0 tok/s (neither 400 from summed worker-seconds nor stale gauge)
+    assert!((tr.live_decode_tps - 160.0).abs() < 1e-3);
+
+    // 2. Completion-only fallback (no realtime_tokens_total) must NOT divide by run_batch
+    let comp_t0 = r#"
+sglang:generation_tokens_total{tp_rank="0",model_name="m"} 5000.0
+sglang:scheduler_stage_seconds_total{tp_rank="0",category="run_batch",model_name="m"} 50.0
+"#;
+    let comp_t1 = r#"
+sglang:generation_tokens_total{tp_rank="0",model_name="m"} 6000.0
+sglang:scheduler_stage_seconds_total{tp_rank="0",category="run_batch",model_name="m"} 50.1
+"#;
+    let c0 = parse_sglang_metrics(comp_t0, "http://127.0.0.1:18012");
+    assert_eq!(c0.batch_seconds_total, None);
+    let mut ctr = TrackerState::new("http://127.0.0.1:18012", None);
+    ctr.update(c0, 10.0);
+    ctr.update(parse_sglang_metrics(comp_t1, "http://127.0.0.1:18012"), 11.0);
+    assert!((ctr.live_decode_tps - 1000.0).abs() < 1e-3);
+
+    // 3. Single worker with both forward_overlap="none" and "overlap" sums cleanly, handles
+    // mixed prefill+decode burst, stale gauge suppression, thresholds, missing batch, and reset
+    let base = |dec: f64, pre: f64, rb_none: f64, rb_ov: f64, gauge: f64| {
+        format!(
+            r#"
+sglang:num_running_reqs{{tp_rank="0",model_name="m"}} 1.0
+sglang:realtime_tokens_total{{tp_rank="0",mode="decode",model_name="m"}} {dec}
+sglang:realtime_tokens_total{{tp_rank="0",mode="prefill_compute",model_name="m"}} {pre}
+sglang:scheduler_stage_seconds_total{{tp_rank="0",category="run_batch",forward_overlap="none",model_name="m"}} {rb_none}
+sglang:scheduler_stage_seconds_total{{tp_rank="0",category="run_batch",forward_overlap="overlap",model_name="m"}} {rb_ov}
+sglang:gen_throughput{{tp_rank="0",model_name="m"}} {gauge}
+sglang:inter_token_latency_seconds_count{{model_name="m"}} 2000.0
+sglang:inter_token_latency_seconds_sum{{model_name="m"}} 10.0
+"#
+        )
+    };
+    let mut strk = TrackerState::new("http://127.0.0.1:18012", None);
+    strk.update(parse_sglang_metrics(&base(100.0, 500.0, 10.0, 5.0, 999.0), "http://127.0.0.1:18012"), 10.0);
+    // Mixed prefill (+100 tok) + decode (+200 tok) in 0.50s (0.20 none + 0.30 overlap) inside 1.50s poll -> 400 tok/s
+    strk.update(parse_sglang_metrics(&base(300.0, 600.0, 10.2, 5.3, 999.0), "http://127.0.0.1:18012"), 11.5);
+    assert!((strk.live_decode_tps - 400.0).abs() < 1e-3);
+    // Below 0.05s threshold (d_batch = 0.04s) falls back to wall rate (20 / 1.0 = 20 tok/s), ignoring stale 999 gauge
+    strk.update(parse_sglang_metrics(&base(320.0, 600.0, 10.24, 5.3, 999.0), "http://127.0.0.1:18012"), 12.5);
+    assert!((strk.live_decode_tps - 20.0).abs() < 1e-3);
+    // At >= 90% of dt (d_batch = 0.90s, dt = 1.0s) falls back to wall rate (180 / 1.0 = 180 tok/s)
+    strk.update(parse_sglang_metrics(&base(500.0, 600.0, 11.14, 5.3, 999.0), "http://127.0.0.1:18012"), 13.5);
+    assert!((strk.live_decode_tps - 180.0).abs() < 1e-3);
+    // Missing batch_seconds_total on tick 4 invalidates prev_batch_seconds so tick 5 uses wall rate
+    let no_batch = r#"
+sglang:num_running_reqs{tp_rank="0",model_name="m"} 1.0
+sglang:realtime_tokens_total{tp_rank="0",mode="decode",model_name="m"} 600.0
+sglang:realtime_tokens_total{tp_rank="0",mode="prefill_compute",model_name="m"} 600.0
+"#;
+    strk.update(parse_sglang_metrics(no_batch, "http://127.0.0.1:18012"), 14.5);
+    assert!((strk.live_decode_tps - 100.0).abs() < 1e-3);
+    strk.update(parse_sglang_metrics(&base(700.0, 600.0, 11.34, 5.3, 999.0), "http://127.0.0.1:18012"), 15.5);
+    assert!((strk.live_decode_tps - 100.0).abs() < 1e-3);
+    // Counter reset (server restart) reports 0.0 instead of spiking
+    strk.update(parse_sglang_metrics(&base(10.0, 20.0, 0.2, 0.0, 999.0), "http://127.0.0.1:18012"), 16.5);
+    assert_eq!(strk.live_decode_tps, 0.0);
+
+    // 4. Idle SGLang history shows avg 0 on History line while keeping lifetime (Avg 200.0) on Decode Speed line
+    let idle_sgl = r#"
+sglang:num_running_reqs{tp_rank="0",model_name="m"} 0.0
+sglang:realtime_tokens_total{tp_rank="0",mode="decode",model_name="m"} 1000.0
+sglang:inter_token_latency_seconds_count{model_name="m"} 2000.0
+sglang:inter_token_latency_seconds_sum{model_name="m"} 10.0
+"#;
+    let mut idle_tr = TrackerState::new("http://127.0.0.1:18012", None);
+    idle_tr.update(parse_sglang_metrics(idle_sgl, "http://127.0.0.1:18012"), 10.0);
+    let plain = get_theme("midnight", true).unwrap();
+    let card = render_card(&idle_tr, plain, None, false, 0.5, None).join("\n");
+    assert!(card.contains("(Avg 200.0)"));
+    assert!(card.contains("avg 0"));
 }
