@@ -5,6 +5,7 @@ pub mod llamacpp;
 pub mod ollama;
 pub mod sglang;
 pub mod splash;
+pub mod tessera;
 pub mod tgi;
 pub mod trtllm;
 pub mod vllm;
@@ -27,6 +28,7 @@ pub fn backend_display_name(backend: &str) -> &str {
         "infernix" => "Infernix",
         "llamacpp" => "llama.cpp",
         "sglang" => "SGLang",
+        "tessera" => "Tessera",
         "ollama" => "Ollama",
         "trtllm" => "TensorRT-LLM",
         "tgi" => "HF TGI",
@@ -50,18 +52,50 @@ pub fn normalize_url(raw: &str) -> String {
     s.to_string()
 }
 
+fn has_metric_prefix(text: &str, prefix: &str) -> bool {
+    text.lines().any(|line| {
+        let trimmed = line.trim_start();
+        !trimmed.is_empty() && !trimmed.starts_with('#') && trimmed.starts_with(prefix)
+    })
+}
+
+fn extract_context_len(obj: &serde_json::Map<String, Value>) -> Option<u64> {
+    obj.get("max_model_len")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .or_else(|| {
+            obj.get("context_length")
+                .and_then(Value::as_u64)
+                .filter(|&n| n > 0)
+        })
+}
+
+fn format_slots_subtitle(obj: &serde_json::Map<String, Value>) -> Option<String> {
+    obj.get("slots")
+        .and_then(Value::as_u64)
+        .filter(|&s| s > 0)
+        .map(|s| {
+            let unit = if s == 1 { "slot" } else { "slots" };
+            format!("{s} {unit}")
+        })
+}
+
 pub fn detect_metrics_backend(text: &str) -> Option<&'static str> {
-    if text.contains("vllm:") {
+    // Check Tessera before vLLM because Tessera exports vllm:kv_* compatibility gauges;
+    // anchor prefixes to non-comment metric names so label values never hijack detection.
+    if has_metric_prefix(text, "tessera:") {
+        Some("tessera")
+    } else if has_metric_prefix(text, "vllm:") {
         Some("vllm")
-    } else if text.contains("sglang:") {
+    } else if has_metric_prefix(text, "sglang:") {
         Some("sglang")
-    } else if text.contains("infernix_") {
+    } else if has_metric_prefix(text, "infernix_") {
         Some("infernix")
-    } else if text.contains("llamacpp:") {
+    } else if has_metric_prefix(text, "llamacpp:") {
         Some("llamacpp")
-    } else if text.contains("nv_trt_llm_") || text.contains("trtllm_") {
+    } else if has_metric_prefix(text, "nv_trt_llm_") || has_metric_prefix(text, "trtllm_") {
         Some("trtllm")
-    } else if text.contains("tgi_") {
+    } else if has_metric_prefix(text, "tgi_") {
         Some("tgi")
     } else {
         None
@@ -106,6 +140,10 @@ pub fn parse_openai_models(val: &Value, url: &str) -> Option<ServerSnapshot> {
             "vllm",
             "Online via /v1/models (/metrics not exposed on this endpoint)",
         ),
+        "tessera" => (
+            "tessera",
+            "Online via /v1/models (/metrics not exposed on this endpoint)",
+        ),
         "llamacpp" | "llama.cpp" => (
             "llamacpp",
             "Start llama-server with --metrics --slots for live stats",
@@ -122,7 +160,12 @@ pub fn parse_openai_models(val: &Value, url: &str) -> Option<ServerSnapshot> {
 
     let mut snap = ServerSnapshot::new(backend, url);
     snap.model = id.to_string();
-    snap.max_context_tokens = first.get("max_model_len").and_then(Value::as_u64);
+    snap.max_context_tokens = extract_context_len(first);
+    if backend == "tessera" {
+        if let Some(sub) = format_slots_subtitle(first) {
+            snap.subtitle_extra = sub;
+        }
+    }
     snap.notice = Some(hint.to_string());
     Some(snap)
 }
@@ -146,6 +189,12 @@ pub fn poll_server(
             return match http::get_text(&format!("{base}/metrics"), timeout, bearer) {
                 Some(t) => sglang::parse_sglang_metrics(&t, &base),
                 None => ServerSnapshot::with_error("sglang", &base, "unreachable"),
+            };
+        }
+        Some("tessera") => {
+            return match http::get_text(&format!("{base}/metrics"), timeout, bearer) {
+                Some(t) => tessera::parse_tessera_metrics(&t, &base),
+                None => ServerSnapshot::with_error("tessera", &base, "unreachable"),
             };
         }
         Some("splash") => {
@@ -193,6 +242,7 @@ pub fn poll_server(
     // Auto-detect backend
     if let Some(text) = http::get_text(&format!("{base}/metrics"), timeout, bearer) {
         match detect_metrics_backend(&text) {
+            Some("tessera") => return tessera::parse_tessera_metrics(&text, &base),
             Some("vllm") => return vllm::parse_vllm_metrics(&text, &base),
             Some("sglang") => return sglang::parse_sglang_metrics(&text, &base),
             Some("infernix") => return infernix::parse_infernix_metrics(&text, &base),
@@ -288,7 +338,7 @@ pub fn fetch_static_metadata(
         }
     }
 
-    if matches!(backend, "vllm" | "sglang" | "llamacpp" | "trtllm" | "tgi") {
+    if matches!(backend, "vllm" | "sglang" | "tessera" | "llamacpp" | "trtllm" | "tgi") {
         if let Some(models) = http::get_json(&format!("{base}/v1/models"), timeout, bearer) {
             let data_first = models
                 .get("data")
@@ -311,8 +361,14 @@ pub fn fetch_static_metadata(
                 .map(ToOwned::to_owned);
 
             meta.max_ctx = data_first
-                .and_then(|m| m.get("max_model_len"))
-                .and_then(Value::as_u64);
+                .and_then(Value::as_object)
+                .and_then(extract_context_len);
+
+            if backend == "tessera" {
+                meta.subtitle = data_first
+                    .and_then(Value::as_object)
+                    .and_then(format_slots_subtitle);
+            }
         }
     }
 
