@@ -10,10 +10,13 @@ use infertop::backends::llamacpp::parse_llamacpp;
 use infertop::backends::ollama::parse_ollama_ps;
 use infertop::backends::sglang::parse_sglang_metrics;
 use infertop::backends::splash::parse_splash_status;
+use infertop::backends::tessera::parse_tessera_metrics;
 use infertop::backends::tgi::parse_tgi_metrics;
 use infertop::backends::trtllm::parse_trtllm_metrics;
 use infertop::backends::vllm::parse_vllm_metrics;
-use infertop::backends::{detect_metrics_backend, normalize_url, parse_openai_models};
+use infertop::backends::{
+    detect_metrics_backend, fetch_static_metadata, normalize_url, parse_openai_models,
+};
 use infertop::config::parse_config_toml;
 use infertop::http;
 use infertop::models::{ServerSnapshot, TrackerState};
@@ -400,6 +403,133 @@ infernix_spec_decode_accepted_tokens_total 277161
     assert!(i_snap.kv_cache_pct.unwrap() > 70.0);
     assert!(i_snap.spec_accept_pct.unwrap() > 56.0);
     assert!(i_snap.prefix_cache_pct.unwrap() > 96.0);
+
+    // Tessera /metrics (must detect as tessera ahead of vllm:kv_* compatibility gauges)
+    let tessera_t0 = r#"
+tessera:requests_running 1
+tessera:requests_waiting 0
+tessera:generation_tokens_total 78717
+tessera:prompt_tokens_total 5342648
+tessera:prompt_tokens_cached_total 5152277
+tessera:time_per_output_token_seconds_sum 0.780553
+tessera:time_per_output_token_seconds_count 136
+tessera:spec_accepted_tokens_total 52000
+tessera:spec_draft_tokens_total 96948
+tessera:spec_verify_steps_total 26808
+tessera:spec_draft_us_total 61498618
+tessera:spec_verify_us_total 406856615
+vllm:kv_active_tokens 131072
+vllm:kv_cache_size_tokens 262144
+"#;
+    assert_eq!(detect_metrics_backend(tessera_t0), Some("tessera"));
+    let ts0 = parse_tessera_metrics(tessera_t0, "http://127.0.0.1:18082");
+    assert_eq!(ts0.backend, "tessera");
+    assert_eq!(ts0.running_requests, 1);
+    assert_eq!(ts0.total_gen_tokens, Some(78717));
+    assert!((ts0.kv_cache_pct.unwrap() - 50.0).abs() < 1e-6);
+    assert_eq!(ts0.kv_cache_detail, "(131K / 262K tok)");
+    assert!(ts0.prefix_cache_pct.unwrap() > 96.0);
+    assert_eq!(ts0.prefix_cache_hits, Some(5_152_277));
+    assert!((ts0.spec_accept_pct.unwrap() - 53.637).abs() < 0.05);
+    assert!((ts0.spec_tok_per_step.unwrap() - 2.9397).abs() < 0.01);
+    assert!((ts0.median_decode_tps.unwrap() - 174.235).abs() < 0.1);
+
+    // Partial-tick Tessera burst (0.7873s active spec time inside 1.50s poll) reports true ~147.3 tok/s
+    // and computes uncached prefill rate (+1,039 compute tokens / 1.50s = 692.7 tok/s)
+    let tessera_t1 = r#"
+tessera:requests_running 1
+tessera:requests_waiting 0
+tessera:generation_tokens_total 78834
+tessera:prompt_tokens_total 5402152
+tessera:prompt_tokens_cached_total 5210742
+tessera:time_per_output_token_seconds_sum 0.780553
+tessera:time_per_output_token_seconds_count 136
+tessera:spec_accepted_tokens_total 52070
+tessera:spec_draft_tokens_total 97103
+tessera:spec_verify_steps_total 26854
+tessera:spec_draft_us_total 61606770
+tessera:spec_verify_us_total 407535757
+vllm:kv_active_tokens 262144
+vllm:kv_cache_size_tokens 262144
+"#;
+    let mut ttr = TrackerState::new("http://127.0.0.1:18082", None);
+    ttr.update(ts0, 10.0);
+    ttr.update(parse_tessera_metrics(tessera_t1, "http://127.0.0.1:18082"), 11.5);
+    assert!((ttr.live_decode_tps - (116.0 / 0.787294)).abs() < 0.1);
+    assert!((ttr.live_prefill_tps - (1039.0 / 1.5)).abs() < 0.5);
+
+    // Continuous Tessera decode (>= 90% of dt) uses end-to-end wall_tps
+    let tessera_t2 = tessera_t1
+        .replace("78834", "79034")
+        .replace("52070", "52200")
+        .replace("26854", "26924")
+        .replace("407535757", "408485757");
+    ttr.update(parse_tessera_metrics(&tessera_t2, "http://127.0.0.1:18082"), 12.5);
+    assert!((ttr.live_decode_tps - 200.0).abs() < 0.1);
+
+    // Tessera DFly2 counters fallback (including zeroed spec_* counters and zero dfly_emitted_total)
+    let tessera_dfly = r#"
+tessera:requests_running 1
+tessera:generation_tokens_total 500
+tessera:spec_draft_tokens_total 0
+tessera:spec_verify_steps_total 0
+tessera:dfly_drafted_total 1000
+tessera:dfly_accepted_total 600
+tessera:dfly_emitted_total 850
+tessera:dfly_rounds_total 250
+"#;
+    let tdf = parse_tessera_metrics(tessera_dfly, "http://127.0.0.1:18081");
+    assert_eq!(tdf.spec_label, "DFly2 Accept");
+    assert!((tdf.spec_accept_pct.unwrap() - 60.0).abs() < 1e-6);
+    assert!((tdf.spec_tok_per_step.unwrap() - 3.4).abs() < 1e-6);
+
+    let tessera_dfly_zero_emit = tessera_dfly.replace("850", "0");
+    let tdf0 = parse_tessera_metrics(&tessera_dfly_zero_emit, "http://127.0.0.1:18081");
+    assert!((tdf0.spec_tok_per_step.unwrap() - 3.4).abs() < 1e-6);
+
+    // Non-speculative Tessera, idle d_gen == 0, and counter reset
+    let mut t_nonspec = TrackerState::new("http://127.0.0.1:18081", None);
+    let ns0 = "tessera:requests_running 1\ntessera:generation_tokens_total 100\ntessera:spec_draft_tokens_total 0\ntessera:spec_verify_steps_total 0\ntessera:spec_draft_us_total 0\ntessera:spec_verify_us_total 0\n";
+    let ns1 = "tessera:requests_running 1\ntessera:generation_tokens_total 250\ntessera:spec_draft_tokens_total 0\ntessera:spec_verify_steps_total 0\ntessera:spec_draft_us_total 0\ntessera:spec_verify_us_total 0\n";
+    t_nonspec.update(parse_tessera_metrics(ns0, "http://127.0.0.1:18081"), 10.0);
+    t_nonspec.update(parse_tessera_metrics(ns1, "http://127.0.0.1:18081"), 11.0);
+    assert!((t_nonspec.live_decode_tps - 150.0).abs() < 1e-6);
+    // Idle tick (d_gen == 0) reports 0.0
+    t_nonspec.update(parse_tessera_metrics(ns1, "http://127.0.0.1:18081"), 12.0);
+    assert_eq!(t_nonspec.live_decode_tps, 0.0);
+    // Counter reset on server restart reports 0.0
+    t_nonspec.update(parse_tessera_metrics(ns0, "http://127.0.0.1:18081"), 13.0);
+    assert_eq!(t_nonspec.live_decode_tps, 0.0);
+
+    // Label/comment mention of "tessera:" inside another backend must NOT hijack detection
+    assert_eq!(
+        detect_metrics_backend("# HELP tessera: fake comment\nvllm:num_requests_running{model_name=\"tessera:7b\"} 1"),
+        Some("vllm")
+    );
+
+    // Tessera /v1/models fallback with max_model_len: null -> context_length + slots
+    let tessera_models_json = json!({
+        "object": "list",
+        "data": [{"id": "eval-model", "owned_by": "tessera", "max_model_len": null, "context_length": 262144, "slots": 1}]
+    });
+    let t_fallback = parse_openai_models(&tessera_models_json, "http://127.0.0.1:18082").unwrap();
+    assert_eq!(t_fallback.backend, "tessera");
+    assert_eq!(t_fallback.max_context_tokens, Some(262144));
+    assert_eq!(t_fallback.subtitle_extra, "1 slot");
+
+    // fetch_static_metadata over loopback HTTP handles max_model_len: null -> context_length and slots
+    let body = r#"{"object":"list","data":[{"id":"eval-model","max_model_len":null,"context_length":262144,"slots":2}]}"#;
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    let (meta_url, mh) = spawn_mock_http(vec![(Duration::ZERO, resp.into_bytes())], Duration::ZERO);
+    let base_meta_url = meta_url.trim_end_matches("/metrics");
+    let meta = fetch_static_metadata(base_meta_url, "tessera", Duration::from_secs(2), None);
+    assert_eq!(meta.model.as_deref(), Some("eval-model"));
+    assert_eq!(meta.max_ctx, Some(262144));
+    assert_eq!(meta.subtitle.as_deref(), Some("2 slots"));
+    let _ = mh.join();
 }
 
 #[test]
@@ -445,11 +575,47 @@ fn test_ui_glyphs_and_border_alignment() {
         assert_eq!(char_width(ch), 1, "glyph {ch:?} is not 1-cell wide");
     }
 
+    let mut tessera_ui_snap = parse_tessera_metrics(
+        r#"
+tessera:requests_running 1
+tessera:requests_waiting 0
+tessera:generation_tokens_total 89943
+tessera:prompt_tokens_total 6019000
+tessera:prompt_tokens_cached_total 5811031
+tessera:spec_accepted_tokens_total 52070
+tessera:spec_draft_tokens_total 97103
+tessera:spec_verify_steps_total 26854
+vllm:kv_active_tokens 131072
+vllm:kv_cache_size_tokens 262144
+"#,
+        "http://127.0.0.1:18082",
+    );
+    tessera_ui_snap.model = "eval-model".to_string();
+    tessera_ui_snap.subtitle_extra = "1 slot".to_string();
+    tessera_ui_snap.max_context_tokens = Some(262144);
+
+    let mut tessera_dfly_snap = parse_tessera_metrics(
+        r#"
+tessera:requests_running 1
+tessera:generation_tokens_total 500
+tessera:dfly_drafted_total 1000
+tessera:dfly_accepted_total 600
+tessera:dfly_emitted_total 850
+tessera:dfly_rounds_total 250
+"#,
+        "http://127.0.0.1:18081",
+    );
+    tessera_dfly_snap.model = "eval-model".to_string();
+    tessera_dfly_snap.subtitle_extra = "2 slots".to_string();
+    tessera_dfly_snap.max_context_tokens = Some(1048576);
+
     let snaps = vec![
         parse_vllm_metrics(SAMPLE_VLLM, "http://127.0.0.1:18000"),
         parse_splash_status(&sample_splash_json(), "http://127.0.0.1:8123"),
         parse_llamacpp(Some(SAMPLE_LLAMACPP), Some(&sample_slots_json()), "http://127.0.0.1:8080"),
         parse_sglang_metrics(SAMPLE_SGLANG, "http://127.0.0.1:30000"),
+        tessera_ui_snap,
+        tessera_dfly_snap,
         ServerSnapshot::with_error("vllm", "http://127.0.0.1:7777", "connection refused"),
     ];
 

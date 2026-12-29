@@ -284,7 +284,7 @@ impl TrackerState {
         enum ItlDelta {
             Absent,
             Insufficient,
-            Rate(f64),
+            Rate { tps: f64, secs: f64 },
         }
         let itl_delta = match (
             snap.itl_count_total,
@@ -299,7 +299,10 @@ impl TrackerState {
                     ItlDelta::Absent
                 } else if dc >= 5.0 && ds >= 0.02 {
                     // Require >= 5 ITL tokens and >= 20ms total ITL to avoid single-step noise
-                    ItlDelta::Rate(dc / ds)
+                    ItlDelta::Rate {
+                        tps: dc / ds,
+                        secs: ds,
+                    }
                 } else {
                     ItlDelta::Insufficient
                 }
@@ -334,7 +337,7 @@ impl TrackerState {
                             // (multi-stream concurrency > 1). Fall back to single-worker run_batch
                             // only when ITL did not advance at all (non-streaming bursts).
                             match itl_delta {
-                                ItlDelta::Rate(itl_tps) => wall_tps.max(itl_tps),
+                                ItlDelta::Rate { tps, .. } => wall_tps.max(tps),
                                 ItlDelta::Insufficient => wall_tps,
                                 ItlDelta::Absent => {
                                     if prompt_not_reset {
@@ -355,11 +358,18 @@ impl TrackerState {
                         } else if !snap.gen_counter_realtime && snap.running_requests > 0 {
                             // Older SGLang without realtime_tokens_total: stream live ITL speed while active
                             match itl_delta {
-                                ItlDelta::Rate(itl_tps) => itl_tps,
+                                ItlDelta::Rate { tps, .. } => tps,
                                 _ => 0.0,
                             }
                         } else {
                             wall_tps
+                        }
+                    } else if snap.backend == "tessera" && d_gen > 0.0 {
+                        // On Tessera over SSH, use active spec draft+verify GPU seconds for
+                        // partial-tick bursts (< 90% of dt); use end-to-end wall_tps when continuous.
+                        match itl_delta {
+                            ItlDelta::Rate { tps, secs } if secs < dt * 0.90 => wall_tps.max(tps),
+                            _ => wall_tps,
                         }
                     } else {
                         wall_tps

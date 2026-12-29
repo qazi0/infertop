@@ -230,7 +230,7 @@ fn enrich_static_metadata(trackers: &mut [TrackerState], timeout: Duration, bear
             .last_snapshot
             .as_ref()
             .is_some_and(|s| s.model == "unknown");
-        if needs_model || matches!(backend.as_str(), "sglang" | "vllm") {
+        if needs_model || matches!(backend.as_str(), "sglang" | "vllm" | "tessera") {
             let meta = fetch_static_metadata(&tr.url, backend, timeout, bearer);
             tr.cached_model = meta.model.clone();
             tr.cached_subtitle = meta.subtitle.clone();
